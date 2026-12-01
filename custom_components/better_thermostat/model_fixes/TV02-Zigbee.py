@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from typing import Final
 
-from homeassistant.components.climate.const import HVACMode
+from homeassistant.components.climate.const import HVACAction, HVACMode
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.better_thermostat.model_fixes.model_quirks import (
@@ -20,6 +21,12 @@ from custom_components.better_thermostat.utils.helpers import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# TV01-ZB / TV02-Zigbee calibrate in 0.1 K steps, so tiny raw sensor jitter
+# causes ±0.1 K write ping-pong unless absorbed inside the steady side band.
+_CALIBRATION_DEADBAND_KELVIN: Final = 0.3
+_BOUNDARY_MARGIN_KELVIN: Final = 0.3
+_SAFE_SIDE_MARGIN_KELVIN: Final = 0.2
 
 
 def _drives_tv02(self: ModelFixHost, entity_id: str) -> bool:
@@ -43,8 +50,72 @@ def _drives_tv02(self: ModelFixHost, entity_id: str) -> bool:
 def fix_local_calibration(
     self: ModelFixHost, entity_id: str, calibration_offset: float
 ) -> float:
-    """Return local calibration offset unchanged for TRV02 devices."""
-    return calibration_offset
+    """Sync local calibration to room temperature with anti-ping-pong deadband.
+
+    Parameters
+    ----------
+    self : ModelFixHost
+        Better Thermostat host providing device state and HA access.
+    entity_id : str
+        Entity id of the TRV the offset belongs to.
+    calibration_offset : float
+        Candidate local calibration offset passed down from calibration math.
+
+    Returns
+    -------
+    float
+        The adjusted local calibration offset.
+    """
+    room_temperature = self.room_temperature
+    if room_temperature is None:
+        return calibration_offset
+
+    trv = self.real_trvs.get(entity_id)
+    if (
+        trv is None
+        or trv.current_temperature is None
+        or trv.calibration_balance is not None
+    ):
+        return calibration_offset
+
+    displayed_temperature = trv.current_temperature
+    raw_temperature = displayed_temperature - trv.last_calibration
+    heat_target_temperature = self.heat_target_temperature
+    action = self.hvac_action
+
+    if action in (HVACAction.IDLE, HVACAction.COOLING):
+        desired_temperature = max(
+            room_temperature, heat_target_temperature + _BOUNDARY_MARGIN_KELVIN
+        )
+        desired_calibration_offset = desired_temperature - raw_temperature
+        if (
+            displayed_temperature >= heat_target_temperature + _SAFE_SIDE_MARGIN_KELVIN
+            and abs(desired_calibration_offset - trv.last_calibration)
+            < _CALIBRATION_DEADBAND_KELVIN
+        ):
+            return trv.last_calibration
+        return desired_calibration_offset
+
+    if action == HVACAction.HEATING:
+        desired_temperature = min(
+            room_temperature, heat_target_temperature - _BOUNDARY_MARGIN_KELVIN
+        )
+        desired_calibration_offset = desired_temperature - raw_temperature
+        if (
+            displayed_temperature <= heat_target_temperature - _SAFE_SIDE_MARGIN_KELVIN
+            and abs(desired_calibration_offset - trv.last_calibration)
+            < _CALIBRATION_DEADBAND_KELVIN
+        ):
+            return trv.last_calibration
+        return desired_calibration_offset
+
+    desired_calibration_offset = room_temperature - raw_temperature
+    if (
+        abs(desired_calibration_offset - trv.last_calibration)
+        < _CALIBRATION_DEADBAND_KELVIN
+    ):
+        return trv.last_calibration
+    return desired_calibration_offset
 
 
 def fix_target_temperature_calibration(
@@ -131,7 +202,7 @@ async def override_set_hvac_mode(
         return False
     if _drives_tv02(self, entity_id) and hvac_mode != HVACMode.OFF:
         _LOGGER.debug(
-            "better_thermostat %s: TRV %s device quirk hvac trv02-zigbee active",
+            "better_thermostat %s: TRV %s device quirk trv02-zigbee active",
             self.device_name,
             entity_id,
         )
