@@ -1320,6 +1320,17 @@ def _balance_calibrator(
     return calibrator
 
 
+def _local_calibration_rounding(
+    hvac_action: HVACAction | None,
+) -> Callable[[float], float]:
+    """Return direction-aware rounding for a local calibration offset."""
+    if hvac_action in _IDLE_OR_COOLING:
+        return Rounding.up
+    if hvac_action == HVACAction.HEATING:
+        return Rounding.down
+    return Rounding.nearest
+
+
 def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float | None:
     """Calculate local delta to adjust the setpoint of the TRV based on the air temperature of the external sensor.
 
@@ -1360,13 +1371,36 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
         )
 
         if _within_tolerance:
-            # Within tolerance the calibration holds, but a controller
-            # keeps its valve data fresh.
+            # Within tolerance the calibration holds, while a controller keeps
+            # its valve data fresh and display-syncing quirks align the TRV
+            # reading with the room temperature.
             if traits.balance is not None:
                 traits.balance.compute(self, entity_id)
             else:
                 self.real_trvs[entity_id].calibration_balance = None
-            return self.real_trvs[entity_id].last_calibration
+            held_trv = self.real_trvs[entity_id]
+            calibration_step = _convert_to_float(held_trv.local_calibration_step)
+            held_calibration = _convert_to_float(held_trv.last_calibration)
+            if (
+                held_trv.current_temperature is not None
+                and calibration_step is not None
+                and held_calibration is not None
+            ):
+                _shifts_setpoint = local_calibration_shifts_setpoint(self, entity_id)
+                _held_offset = (
+                    -float(held_calibration)
+                    if _shifts_setpoint
+                    else float(held_calibration)
+                )
+                _fixed_offset = fix_local_calibration(self, entity_id, _held_offset)
+                if _fixed_offset != _held_offset:
+                    _rounded_offset = round_by_step(
+                        _fixed_offset,
+                        float(calibration_step),
+                        _local_calibration_rounding(self.hvac_action),
+                    )
+                    return -_rounded_offset if _shifts_setpoint else _rounded_offset
+            return held_trv.last_calibration
 
     _cur_trv_temperature_raw = self.real_trvs[entity_id].current_temperature
     _calibration_step = self.real_trvs[entity_id].local_calibration_step
@@ -1451,9 +1485,13 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
     if traits.adjust is not None:
 
         def _legacy_offset(valve_position: float) -> float:
-            margin = min(
-                0.0, self.real_trvs[entity_id].min_local_calibration - _sync_calibration
+            trv = self.real_trvs[entity_id]
+            lower_limit = (
+                -trv.max_local_calibration
+                if _shifts_setpoint
+                else trv.min_local_calibration
             )
+            margin = min(0.0, lower_limit - _sync_calibration)
             return _sync_calibration + margin * valve_position
 
         _new_trv_calibration, _skip_post_adjustments = traits.adjust(
@@ -1481,9 +1519,6 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
                 if _new_trv_calibration < 0.0:
                     _new_trv_calibration += self.tolerance * 2.0
 
-    _new_trv_calibration = fix_local_calibration(self, entity_id, _new_trv_calibration)
-
-    if not _skip_post_adjustments:
         _overheating_protection = advanced_flag(
             self.real_trvs[entity_id].advanced, CONF_PROTECT_OVERHEATING
         )
@@ -1515,18 +1550,15 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
                         self.tolerance,
                     )
 
+    _new_trv_calibration = fix_local_calibration(self, entity_id, _new_trv_calibration)
+
     # Direction-aware rounding for local calibration offset.
     # Calibration offset works inversely to setpoint: a positive offset makes
     # the TRV read a higher temperature (closing the valve), a negative offset
     # makes it read lower (opening the valve).
     # Idle and cooling round the offset UP to ensure the valve closes.
     # When HEATING, round offset DOWN to ensure the valve opens.
-    if self.hvac_action in _IDLE_OR_COOLING:
-        _cal_rounding = Rounding.up
-    elif self.hvac_action == HVACAction.HEATING:
-        _cal_rounding = Rounding.down
-    else:
-        _cal_rounding = Rounding.nearest
+    _cal_rounding = _local_calibration_rounding(self.hvac_action)
     _new_trv_calibration = round_by_step(
         _new_trv_calibration, _calibration_step, _cal_rounding
     )

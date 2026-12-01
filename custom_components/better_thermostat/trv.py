@@ -329,6 +329,9 @@ class Trv:
     # The follow-up control cycle for a budget-deferred write; None when no
     # retry is scheduled.
     budget_retry: BudgetRetry | None = None
+    # Pending timer recheck for a bounded local-calibration setpoint pulse;
+    # None when no pulse timeout is active.
+    pulse_recheck: BudgetRetry | None = None
     # Whether a follow-up control cycle is already scheduled for this
     # TRV's next reachability-retry window.
     reachability_retry_pending: bool = False
@@ -404,6 +407,9 @@ class Trv:
             "_danfoss_external_sensor_written_at",
             "_shelly_blu_external_temperature_celsius",
             "_shelly_blu_external_temperature_written_at",
+            "_ts0601_pulse_direction",
+            "_ts0601_pulse_started_monotonic",
+            "_ts0601_pulse_cooldown_until_monotonic",
         ):
             self.extra.pop(key, None)
 

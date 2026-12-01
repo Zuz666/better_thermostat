@@ -5,9 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Final
 
-from homeassistant.components.climate.const import HVACAction, HVACMode
+from homeassistant.components.climate.const import HVACMode
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.better_thermostat.model_fixes.local_calibration import (
+    sync_display_local_calibration,
+)
 from custom_components.better_thermostat.model_fixes.model_quirks import (
     get_model_quirks_name,
 )
@@ -66,56 +69,14 @@ def fix_local_calibration(
     float
         The adjusted local calibration offset.
     """
-    room_temperature = self.room_temperature
-    if room_temperature is None:
-        return calibration_offset
-
-    trv = self.real_trvs.get(entity_id)
-    if (
-        trv is None
-        or trv.current_temperature is None
-        or trv.calibration_balance is not None
-    ):
-        return calibration_offset
-
-    displayed_temperature = trv.current_temperature
-    raw_temperature = displayed_temperature - trv.last_calibration
-    heat_target_temperature = self.heat_target_temperature
-    action = self.hvac_action
-
-    if action in (HVACAction.IDLE, HVACAction.COOLING):
-        desired_temperature = max(
-            room_temperature, heat_target_temperature + _BOUNDARY_MARGIN_KELVIN
-        )
-        desired_calibration_offset = desired_temperature - raw_temperature
-        if (
-            displayed_temperature >= heat_target_temperature + _SAFE_SIDE_MARGIN_KELVIN
-            and abs(desired_calibration_offset - trv.last_calibration)
-            < _CALIBRATION_DEADBAND_KELVIN
-        ):
-            return trv.last_calibration
-        return desired_calibration_offset
-
-    if action == HVACAction.HEATING:
-        desired_temperature = min(
-            room_temperature, heat_target_temperature - _BOUNDARY_MARGIN_KELVIN
-        )
-        desired_calibration_offset = desired_temperature - raw_temperature
-        if (
-            displayed_temperature <= heat_target_temperature - _SAFE_SIDE_MARGIN_KELVIN
-            and abs(desired_calibration_offset - trv.last_calibration)
-            < _CALIBRATION_DEADBAND_KELVIN
-        ):
-            return trv.last_calibration
-        return desired_calibration_offset
-
-    desired_calibration_offset = room_temperature - raw_temperature
-    if (
-        abs(desired_calibration_offset - trv.last_calibration)
-        < _CALIBRATION_DEADBAND_KELVIN
-    ):
-        return trv.last_calibration
-    return desired_calibration_offset
+    return sync_display_local_calibration(
+        self,
+        entity_id,
+        calibration_offset,
+        hold_margin_kelvin=_BOUNDARY_MARGIN_KELVIN,
+        safe_side_margin_kelvin=_SAFE_SIDE_MARGIN_KELVIN,
+        deadband_kelvin=_CALIBRATION_DEADBAND_KELVIN,
+    )
 
 
 def fix_target_temperature_calibration(

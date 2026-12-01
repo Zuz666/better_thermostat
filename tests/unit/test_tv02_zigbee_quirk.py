@@ -2,20 +2,35 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.climate.const import HVACAction, HVACMode
 from homeassistant.const import UnitOfTemperature
+from homeassistant.core import State
 import pytest
 
+from custom_components.better_thermostat.calibration import calculate_calibration_local
+from custom_components.better_thermostat.core.decide import running_kernel_state
+from custom_components.better_thermostat.core.fsm.control_mode import (
+    ControlMode,
+    ControlModeState,
+)
+from custom_components.better_thermostat.model_fixes.local_calibration import (
+    resolve_trv_target_temperature,
+)
 from custom_components.better_thermostat.model_fixes.model_quirks import (
     get_model_quirks_name,
     load_model_quirks,
 )
 from custom_components.better_thermostat.trv import Trv
-from custom_components.better_thermostat.utils.const import CalibrationMode
-from tests.factories import ThermostatStandIn, trv_record
+from custom_components.better_thermostat.utils.const import (
+    CONF_PROTECT_OVERHEATING,
+    CalibrationMode,
+    CalibrationOutput,
+)
+from tests.factories import DEFAULT_TRV_ID, ThermostatStandIn, make_bt, trv_record
 
 TV02 = import_module("custom_components.better_thermostat.model_fixes.TV02-Zigbee")
 
@@ -29,6 +44,7 @@ def _make_host(
     hvac_action: HVACAction | None = HVACAction.IDLE,
     displayed_temperature: float | None = 22.0,
     last_calibration: float = -2.0,
+    target_temp_step: float = 0.5,
     with_calibration_balance: bool = False,
     include_trv: bool = True,
     model: str = "TV01-ZB",
@@ -40,6 +56,7 @@ def _make_host(
     host.room_temperature = room_temperature
     host.heat_target_temperature = heat_target_temperature
     host.hvac_action = hvac_action
+    host.kernel_state = running_kernel_state()
     host.hass = MagicMock()
     host.hass.config.units.temperature_unit = UnitOfTemperature.CELSIUS
     host.hass.services.async_call = AsyncMock()
@@ -47,7 +64,11 @@ def _make_host(
         host.real_trvs = dict[str, Trv]()
         return host
 
-    trv = trv_record(entity_id=ENTITY_ID, last_calibration=last_calibration)
+    trv = trv_record(
+        entity_id=ENTITY_ID,
+        last_calibration=last_calibration,
+        target_temp_step=target_temp_step,
+    )
     trv.model = model
     trv.current_temperature = displayed_temperature
     if with_calibration_balance:
@@ -177,7 +198,7 @@ class TestTv02FixLocalCalibrationDeadband:
             displayed_temperature=21.8,
             last_calibration=-2.0,
         )
-        # raw = 23.8; desired = 21.8 => -2.0; wait make displayed 21.75 => desired 21.8 delta 0.05
+        # raw = 23.75; desired = 21.8 => -1.95 (delta 0.05 < 0.3)
         host.real_trvs[ENTITY_ID].current_temperature = 21.75
         assert TV02.fix_local_calibration(host, ENTITY_ID, -5.0) == -2.0
 
@@ -265,3 +286,74 @@ class TestTv02FixLocalCalibrationDeadband:
         )
         # raw = 23.0; desired = 21.5 => -1.5 (delta 0.5 >= 0.3)
         assert TV02.fix_local_calibration(host, ENTITY_ID, -5.0) == pytest.approx(-1.5)
+
+
+class TestTv02QuantizationOverheatingAndFallback:
+    """Target quantization, overheating integration, and sensor fallback sync."""
+
+    def test_target_temperature_quantizes_to_trv_half_degree_step(self) -> None:
+        """Idle margin builds on the TRV setpoint quantized to its 0.5 degree step."""
+        host = _make_host(
+            hvac_action=HVACAction.IDLE,
+            heat_target_temperature=21.2,
+            room_temperature=21.1,
+            displayed_temperature=21.0,
+            last_calibration=-2.0,
+            target_temp_step=0.5,
+        )
+        trv = host.real_trvs[ENTITY_ID]
+        assert resolve_trv_target_temperature(host, trv) == pytest.approx(21.0)
+        # raw = 23.0; desired = max(21.1, 21.0 + 0.3) = 21.3 => -1.7
+        assert TV02.fix_local_calibration(host, ENTITY_ID, -2.0) == pytest.approx(-1.7)
+
+    def test_protect_overheating_idle_remains_steady_across_cycles(self) -> None:
+        """Overheating protection under IDLE keeps steady TV02 display calibration."""
+        bt = make_bt(
+            hvac_action=HVACAction.IDLE,
+            room_temperature=22.0,
+            heat_target_temperature=21.0,
+            tolerance=0.5,
+        )
+        trv = bt.real_trvs[DEFAULT_TRV_ID]
+        trv.model = "TV01-ZB"
+        trv.model_quirks = TV02._MODEL_QUIRKS
+        trv.calibration = CalibrationOutput.LOCAL_BASED
+        trv.local_calibration_step = 0.1
+        trv.target_temp_step = 0.5
+        trv.current_temperature = 23.0
+        trv.last_calibration = 0.0
+        trv.valve_position = 50.0
+        trv.advanced = {
+            "calibration_mode": CalibrationMode.HEATING_POWER_CALIBRATION,
+            "calibration": CalibrationOutput.LOCAL_BASED,
+            CONF_PROTECT_OVERHEATING: True,
+        }
+
+        first_offset = calculate_calibration_local(bt, DEFAULT_TRV_ID)
+        assert first_offset == pytest.approx(-1.0)
+
+        trv.current_temperature = 22.0
+        trv.last_calibration = first_offset
+        second_offset = calculate_calibration_local(bt, DEFAULT_TRV_ID)
+        assert second_offset == pytest.approx(-1.0)
+
+    def test_sensor_fallback_syncs_to_live_trv_average_not_stale_room_sensor(
+        self,
+    ) -> None:
+        """Under SENSOR_FALLBACK the quirk syncs against live TRV temperatures."""
+        host = _make_host(
+            hvac_action=HVACAction.HEATING,
+            heat_target_temperature=21.5,
+            room_temperature=18.0,
+            displayed_temperature=22.0,
+            last_calibration=0.0,
+        )
+        host.kernel_state = replace(
+            host.kernel_state,
+            control_mode=ControlModeState(mode=ControlMode.SENSOR_FALLBACK),
+        )
+        host.hass.states.get.return_value = State(
+            ENTITY_ID, HVACMode.HEAT, {"current_temperature": 22.0}
+        )
+        # Effective room temperature is 22.0; desired = min(22.0, 21.2) = 21.2 => -0.8
+        assert TV02.fix_local_calibration(host, ENTITY_ID, -5.0) == pytest.approx(-0.8)

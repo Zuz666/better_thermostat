@@ -358,7 +358,7 @@ WRITING_SURFACE = {
 }
 QUIRK_PACKAGE = "custom_components.better_thermostat.model_fixes"
 QUIRKS_DIR = Path(SPZB0001.__file__).parent
-NOT_A_MODEL = {"__init__", "model_quirks", "types"}
+NOT_A_MODEL = {"__init__", "local_calibration", "model_quirks", "types"}
 
 
 def _writing_pairs():

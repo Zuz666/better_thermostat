@@ -54,6 +54,7 @@ from .const import (
     CONF_DOOR_OFF_DELAY,
     CONF_DOOR_OFF_DELAY_AFTER,
     CONF_DOOR_SENSORS,
+    CONF_FAST_VALVE_SETPOINT_PULSE,
     CONF_HEAT_AUTO_SWAPPED,
     CONF_HOMEMATICIP,
     CONF_HUMIDITY_SENSOR,
@@ -105,6 +106,7 @@ TrvAdvanced = TypedDict(  # noqa: UP013
         "child_lock": bool,
         "homematicip": bool,
         "keep_sensor_selection": bool,
+        "fast_valve_setpoint_pulse": bool,
         "balance_mode": StoredChoice,
     },
     total=False,
@@ -189,6 +191,7 @@ type _FlagKey = Literal[
     "child_lock",
     "homematicip",
     "keep_sensor_selection",
+    "fast_valve_setpoint_pulse",
 ]
 
 _TEXT_KEYS: Final[tuple[_TextKey, ...]] = (
@@ -227,6 +230,7 @@ _FLAG_KEYS: Final[tuple[_FlagKey, ...]] = (
     CONF_CHILD_LOCK,
     CONF_HOMEMATICIP,
     CONF_KEEP_SENSOR_SELECTION,
+    CONF_FAST_VALVE_SETPOINT_PULSE,
 )
 
 

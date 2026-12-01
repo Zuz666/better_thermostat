@@ -2659,6 +2659,13 @@ def calibration_match_tolerance(step: float | None) -> float:
     return max(OFFSET_MATCH_TOLERANCE_K, step + 1e-6)
 
 
+def calibration_confirm_tolerance(step: float | None) -> float:
+    """Return the confirmation tolerance in Kelvin for matching an in-flight offset."""
+    if step is None or step <= 0:
+        return OFFSET_MATCH_TOLERANCE_K
+    return min(OFFSET_MATCH_TOLERANCE_K, step * 0.4)
+
+
 def matches_any_setpoint(
     value: float | None,
     setpoints: set[float],

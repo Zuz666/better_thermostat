@@ -1,65 +1,90 @@
 """Model quirks for TS0601 thermostat devices.
 
-These helpers fix or adapt device-reported values for TS0601 thermostat
-devices used by the Better Thermostat integration.
+These helpers fix or adapt device-reported and outbound values for TS0601
+thermostat devices used by the Better Thermostat integration.
 """
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Literal
 
-from homeassistant.components.climate.const import HVACAction
+from homeassistant.components.climate.const import HVACAction, HVACMode
 
+from custom_components.better_thermostat.core.fsm.control_mode import ControlMode
+from custom_components.better_thermostat.model_fixes.local_calibration import (
+    VALVE_OPEN_COMPLETE_PERCENT,
+    VALVE_PULSE_CLOSE_START_MIN_PERCENT,
+    VALVE_PULSE_OPEN_START_MAX_PERCENT,
+    resolve_live_valve_position,
+    resolve_trv_target_temperature,
+    sync_display_local_calibration,
+)
 from custom_components.better_thermostat.model_fixes.types import (
+    LocalCalibrationSetpointPlan,
+    LocalCalibrationSetpointQuirk,
     ModelFixHost,
     ModelFixTrv,
     ModelQuirks,
 )
+from custom_components.better_thermostat.utils.advanced_flags import advanced_flag
+from custom_components.better_thermostat.utils.const import (
+    CONF_FAST_VALVE_SETPOINT_PULSE,
+    CONF_HOMEMATICIP,
+)
 from custom_components.better_thermostat.utils.helpers import (
-    convert_to_float,
     convert_to_float_celsius,
-    state_is_live,
     state_temperature_unit,
 )
 
 # Empirically measured on Tuya _TZE200_ckud7u2l (MCU 2.0.0): keeping displayed
-# local temperature at least 0.5 K above/below setpoint prevents unrequested
-# openings/closings while 0.75 K deadband absorbs 0.5 K offset quantization.
+# local temperature at least 0.5 K past the TRV setpoint avoids unrequested
+# valve steps while a 0.75 K deadband absorbs 0.5 K offset quantization.
 _HOLD_MARGIN_KELVIN: Final = 0.5
 _HOLD_DEADBAND_KELVIN: Final = 0.75
-_CLOSE_SNAP_KELVIN: Final = 7.0
-_CLOSE_SNAP_ACTIVE_KELVIN: Final = 6.5
-_OPEN_SNAP_KELVIN: Final = 9.5
-_OPEN_SNAP_ACTIVE_KELVIN: Final = 9.0
-_OPEN_COMPLETE_PERCENT: Final = 80.0
+
+# Setpoint pulse amplitudes and safety bounds when ``fast_valve_setpoint_pulse``
+# is enabled on a TRV that reports live valve position telemetry.
+_PULSE_OPEN_DELTA_KELVIN: Final = 12.0
+_PULSE_CLOSE_DELTA_KELVIN: Final = 10.0
+_PULSE_MAX_DURATION_SECONDS: Final = 90.0
+_PULSE_SUCCESS_COOLDOWN_SECONDS: Final = 180.0
+_PULSE_TIMEOUT_COOLDOWN_SECONDS: Final = 900.0
+_DEFAULT_MIN_SETPOINT_CELSIUS: Final = 5.0
 
 
-def _read_valve_position(host: ModelFixHost, trv: ModelFixTrv) -> float | None:
-    """Return the TRV's current valve opening percentage when known."""
-    if trv.valve_position is not None:
-        return trv.valve_position
-    if trv.valve_position_entity is not None:
-        valve_state = host.hass.states.get(trv.valve_position_entity)
-        if state_is_live(valve_state):
-            return convert_to_float(
-                valve_state.state, host.device_name, "fix_local_calibration"
-            )
-    if trv.hvac_action == HVACAction.IDLE:
-        return 0.0
-    if trv.hvac_action == HVACAction.HEATING:
-        return 100.0
-    return None
+def _clear_pulse(trv: ModelFixTrv, *, cooldown_until: float | None = None) -> None:
+    """Clear any active setpoint pulse bookkeeping on ``trv``."""
+    trv.extra.pop("_ts0601_pulse_direction", None)
+    trv.extra.pop("_ts0601_pulse_started_monotonic", None)
+    if cooldown_until is not None:
+        trv.extra["_ts0601_pulse_cooldown_until_monotonic"] = cooldown_until
+
+
+def _pulse_setpoint(
+    trv: ModelFixTrv,
+    displayed_temperature: float,
+    target_temperature: float,
+    direction: Literal["open", "close"],
+) -> float:
+    """Compute a single-stroke opening or closing setpoint bounded by device limits."""
+    if direction == "open":
+        return min(
+            trv.max_temp,
+            max(displayed_temperature, target_temperature) + _PULSE_OPEN_DELTA_KELVIN,
+        )
+    min_temperature = (
+        trv.min_temp if trv.min_temp is not None else _DEFAULT_MIN_SETPOINT_CELSIUS
+    )
+    return max(
+        min_temperature,
+        min(displayed_temperature, target_temperature) - _PULSE_CLOSE_DELTA_KELVIN,
+    )
 
 
 def fix_local_calibration(
     self: ModelFixHost, entity_id: str, calibration_offset: float
 ) -> float:
-    """Normalize a local calibration offset for TS0601 thermostat devices.
-
-    Keeps the TRV display synced to real room temperature when settled at
-    end positions (with a 0.5 K hold margin past the setpoint) and issues a
-    single-stroke temperature snap when opening or closing the valve so the
-    device moves in one smooth stroke instead of 5-minute 5 % steps.
+    """Sync the TRV display to the effective room temperature without snap jumps.
 
     Parameters
     ----------
@@ -75,65 +100,120 @@ def fix_local_calibration(
     float
         The adjusted local calibration offset.
     """
-    room_temperature = self.room_temperature
-    if room_temperature is None:
-        return calibration_offset
+    return sync_display_local_calibration(
+        self,
+        entity_id,
+        calibration_offset,
+        hold_margin_kelvin=_HOLD_MARGIN_KELVIN,
+        safe_side_margin_kelvin=_HOLD_MARGIN_KELVIN,
+        deadband_kelvin=_HOLD_DEADBAND_KELVIN,
+    )
 
+
+def resolve_local_calibration_setpoint(
+    self: ModelFixHost, entity_id: str, setpoint: float
+) -> LocalCalibrationSetpointPlan:
+    """Return a bounded transient setpoint pulse when ``fast_valve_setpoint_pulse`` is on.
+
+    When disabled (the default), offline/unreadable valve telemetry applies, or
+    the thermostat is off/held/in ``SENSOR_FALLBACK``/``homematicip``, the room
+    setpoint is returned untouched so the device stays purely on local-offset
+    synchronization.
+
+    Parameters
+    ----------
+    self : ModelFixHost
+        Better Thermostat host providing device state, clock, and kernel state.
+    entity_id : str
+        Entity id of the TRV being commanded.
+    setpoint : float
+        Normal room heating setpoint, in °C.
+
+    Returns
+    -------
+    LocalCalibrationSetpointPlan
+        Setpoint to command and an optional timeout in seconds to restore the
+        room setpoint if valve telemetry has not yet reported completion.
+    """
     trv = self.real_trvs.get(entity_id)
+    if trv is None:
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+
     if (
-        trv is None
-        or trv.current_temperature is None
+        not advanced_flag(trv.advanced, CONF_FAST_VALVE_SETPOINT_PULSE)
+        or advanced_flag(trv.advanced, CONF_HOMEMATICIP)
         or trv.calibration_balance is not None
+        or self.bt_hvac_mode == HVACMode.OFF
+        or self.kernel_state.control_mode.mode != ControlMode.OPTIMAL
+        or trv.current_temperature is None
     ):
-        return calibration_offset
+        _clear_pulse(trv)
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
-    displayed_temperature = trv.current_temperature
-    raw_temperature = displayed_temperature - trv.last_calibration
-    heat_target_temperature = self.heat_target_temperature
+    valve_position = resolve_live_valve_position(self, trv)
+    if valve_position is None:
+        _clear_pulse(trv)
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+
     action = self.hvac_action
-    valve_position = _read_valve_position(self, trv)
-
-    if action in (HVACAction.IDLE, HVACAction.COOLING):
-        if valve_position is not None and valve_position > 0.0:
-            if (
-                displayed_temperature
-                >= heat_target_temperature + _CLOSE_SNAP_ACTIVE_KELVIN
-            ):
-                return trv.last_calibration
-            return (heat_target_temperature + _CLOSE_SNAP_KELVIN) - raw_temperature
-
-        desired_temperature = max(
-            room_temperature, heat_target_temperature + _HOLD_MARGIN_KELVIN
-        )
-        if (
-            displayed_temperature >= heat_target_temperature + _HOLD_MARGIN_KELVIN
-            and abs(displayed_temperature - desired_temperature) < _HOLD_DEADBAND_KELVIN
-        ):
-            return trv.last_calibration
-        return desired_temperature - raw_temperature
-
+    desired_direction: Literal["open", "close"] | None = None
     if action == HVACAction.HEATING:
-        if valve_position is not None and valve_position < _OPEN_COMPLETE_PERCENT:
-            if (
-                displayed_temperature
-                <= heat_target_temperature - _OPEN_SNAP_ACTIVE_KELVIN
-            ):
-                return trv.last_calibration
-            return (heat_target_temperature - _OPEN_SNAP_KELVIN) - raw_temperature
+        desired_direction = "open"
+    elif action in (HVACAction.IDLE, HVACAction.COOLING):
+        desired_direction = "close"
 
-        desired_temperature = min(
-            room_temperature, heat_target_temperature - _HOLD_MARGIN_KELVIN
-        )
-        if (
-            displayed_temperature <= heat_target_temperature - _HOLD_MARGIN_KELVIN
-            and abs(displayed_temperature - desired_temperature) < _HOLD_DEADBAND_KELVIN
-        ):
-            return trv.last_calibration
-        return desired_temperature - raw_temperature
+    if desired_direction is None:
+        _clear_pulse(trv)
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
-    if abs(displayed_temperature - room_temperature) < _HOLD_DEADBAND_KELVIN:
-        return trv.last_calibration
-    return room_temperature - raw_temperature
+    now = self.clock.monotonic()
+    active_direction = trv.extra.get("_ts0601_pulse_direction")
+    started = trv.extra.get("_ts0601_pulse_started_monotonic")
+    target_temperature = resolve_trv_target_temperature(self, trv)
+
+    if active_direction is not None:
+        completed = (
+            active_direction == "open" and valve_position >= VALVE_OPEN_COMPLETE_PERCENT
+        ) or (active_direction == "close" and valve_position <= 0.0)
+        if completed:
+            _clear_pulse(trv, cooldown_until=now + _PULSE_SUCCESS_COOLDOWN_SECONDS)
+            return LocalCalibrationSetpointPlan(setpoint=setpoint)
+        if active_direction != desired_direction:
+            _clear_pulse(trv)
+        elif started is None or now - started >= _PULSE_MAX_DURATION_SECONDS:
+            _clear_pulse(trv, cooldown_until=now + _PULSE_TIMEOUT_COOLDOWN_SECONDS)
+            return LocalCalibrationSetpointPlan(setpoint=setpoint)
+        else:
+            remaining = _PULSE_MAX_DURATION_SECONDS - (now - started)
+            return LocalCalibrationSetpointPlan(
+                setpoint=_pulse_setpoint(
+                    trv, trv.current_temperature, target_temperature, active_direction
+                ),
+                recheck_after_seconds=remaining,
+            )
+
+    cooldown_until = trv.extra.get("_ts0601_pulse_cooldown_until_monotonic")
+    if cooldown_until is not None and now < cooldown_until:
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+
+    needs_pulse = (
+        desired_direction == "open"
+        and valve_position <= VALVE_PULSE_OPEN_START_MAX_PERCENT
+    ) or (
+        desired_direction == "close"
+        and valve_position >= VALVE_PULSE_CLOSE_START_MIN_PERCENT
+    )
+    if not needs_pulse:
+        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+
+    trv.extra["_ts0601_pulse_direction"] = desired_direction
+    trv.extra["_ts0601_pulse_started_monotonic"] = now
+    return LocalCalibrationSetpointPlan(
+        setpoint=_pulse_setpoint(
+            trv, trv.current_temperature, target_temperature, desired_direction
+        ),
+        recheck_after_seconds=_PULSE_MAX_DURATION_SECONDS,
+    )
 
 
 def fix_target_temperature_calibration(
@@ -231,6 +311,10 @@ class _Surface:
     )
     override_set_hvac_mode = staticmethod(override_set_hvac_mode)
     override_set_temperature = staticmethod(override_set_temperature)
+    resolve_local_calibration_setpoint = staticmethod(
+        resolve_local_calibration_setpoint
+    )
 
 
 _MODEL_QUIRKS: ModelQuirks = _Surface()
+_LOCAL_CALIBRATION_SETPOINT_QUIRK: LocalCalibrationSetpointQuirk = _Surface()

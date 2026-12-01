@@ -12,7 +12,7 @@ import json
 import logging
 import math
 from random import randint
-from typing import TYPE_CHECKING, Any, Final, override
+from typing import TYPE_CHECKING, Any, override
 
 # Home Assistant imports
 from homeassistant.components.climate import ClimateEntity
@@ -123,6 +123,10 @@ from .events.temperature import (
 )
 from .events.trv import trigger_trv_change
 from .events.window import trigger_window_change, window_queue
+from .model_fixes.local_calibration import (
+    crossed_valve_boundary,
+    resolve_readonly_valve_sensor_position,
+)
 from .model_fixes.model_quirks import (
     highest_applied_calibration_offset,
     initial_tweak,
@@ -132,6 +136,7 @@ from .model_fixes.model_quirks import (
     lowest_setpoint,
     offset_from_device,
     quirk_ignores_calibration_offset,
+    trv_report_is_unreadable,
 )
 from .model_fixes.types import ExternalTemperatureQuirk
 from .switch import restored_child_lock, restored_window_detection
@@ -222,6 +227,7 @@ from .utils.helpers import (
     async_fire_logbook_entry,
     async_normalize_bt_entity_ids,
     attr_to_celsius,
+    calibration_confirm_tolerance,
     configured_calibration_mode,
     configured_calibration_output,
     convert_to_float,
@@ -587,50 +593,41 @@ async def _refresh_trv_model(self: BetterThermostat, entity_id: str) -> None:
     trv.model = resolved_model
 
 
-_VALVE_OPEN_COMPLETE_PERCENT: Final = 80.0
+def _resolve_reported_valve_position(
+    self: BetterThermostat, trv: Trv, trv_state: State | None
+) -> float | None:
+    """Resolve the live valve position from the TRV attribute or read-only sensor."""
+    attrs: Mapping[str, object] = trv_state.attributes if trv_state else {}
+    raw_valve = attrs.get("valve_position")
+    if raw_valve is not None:
+        reported = convert_to_float(str(raw_valve), self.device_name, "valve_position")
+        if reported is not None:
+            return reported
+    if trv.valve_position_writable is False:
+        return resolve_readonly_valve_sensor_position(self, trv)
+    return None
 
 
-def _crossed_valve_snap_boundary(
-    old_position: float | None, new_position: float
-) -> bool:
-    """Whether a read-only valve report completed or left an end-position snap."""
-    if old_position is None:
-        return True
-    if (old_position <= 0.0) != (new_position <= 0.0):
-        return True
-    return (old_position >= _VALVE_OPEN_COMPLETE_PERCENT) != (
-        new_position >= _VALVE_OPEN_COMPLETE_PERCENT
-    )
-
-
-def _track_readonly_valve_entities(self: BetterThermostat) -> None:
-    """Subscribe to read-only valve entities for LOCAL_BASED TRVs not yet tracked."""
-    try:
-        trvs = list(self.real_trvs.values())
-    except Exception:
-        _LOGGER.warning(
-            "better_thermostat %s: could not read TRVs to track valve entities",
-            self.device_name,
-            exc_info=True,
-        )
-        return
-    readonly_valve_entities = list(
+def _track_readonly_valve_entity_ids(self: BetterThermostat) -> None:
+    """Subscribe to read-only valve entity ids for LOCAL_BASED TRVs not yet tracked."""
+    readonly_valve_entity_ids = list(
         dict.fromkeys(
             trv.valve_position_entity
-            for trv in trvs
-            if trv.calibration is CalibrationOutput.LOCAL_BASED
+            for entity_id in self.real_trvs
+            if (trv := self.real_trvs[entity_id]).calibration
+            is CalibrationOutput.LOCAL_BASED
             and trv.valve_position_entity is not None
             and trv.valve_position_writable is False
-            and trv.valve_position_entity not in self._tracked_readonly_valve_entities
+            and trv.valve_position_entity not in self._tracked_readonly_valve_entity_ids
         )
     )
-    if not readonly_valve_entities:
+    if not readonly_valve_entity_ids:
         return
-    for valve_entity_id in readonly_valve_entities:
-        self._tracked_readonly_valve_entities[valve_entity_id] = None
+    for valve_entity_id in readonly_valve_entity_ids:
+        self._tracked_readonly_valve_entity_ids[valve_entity_id] = None
     self.async_on_remove(
         async_track_state_change_event(
-            self.hass, readonly_valve_entities, self._trigger_valve_position_change
+            self.hass, readonly_valve_entity_ids, self._trigger_valve_position_change
         )
     )
 
@@ -1551,7 +1548,7 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
         # learners ran before the change has not held after it.
         self.learning_pause_changes = 0
         self._async_unsub_state_changed: CALLBACK_TYPE | None = None
-        self._tracked_readonly_valve_entities: dict[str, None] = {}
+        self._tracked_readonly_valve_entity_ids: dict[str, None] = {}
         # Every configured entity, each once, in the order it was registered;
         # the battery scan visits them in that order.
         self.all_entities: dict[str, None] = {}
@@ -2220,16 +2217,16 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
     def _trigger_valve_position_change(
         self, event: Event[EventStateChangedData]
     ) -> None:
-        """Cache read-only valve position reports and trigger on snap completion."""
+        """Cache read-only valve position reports and trigger on boundary crossings."""
         valve_entity_id = event.data.get("entity_id")
+        if valve_entity_id is None:
+            return
         new_state = event.data.get("new_state")
-        if valve_entity_id is None or not state_is_live(new_state):
-            return
-        new_position = convert_to_float(
-            new_state.state, self.device_name, "valve_position"
+        new_position = (
+            convert_to_float(new_state.state, self.device_name, "valve_position")
+            if state_is_live(new_state)
+            else None
         )
-        if new_position is None:
-            return
         for entity_id, trv in self.real_trvs.items():
             if trv.valve_position_entity != valve_entity_id:
                 continue
@@ -2238,7 +2235,8 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
             if (
                 trv.calibration is CalibrationOutput.LOCAL_BASED
                 and not device_released(self, entity_id)
-                and _crossed_valve_snap_boundary(old_position, new_position)
+                and old_position != new_position
+                and crossed_valve_boundary(old_position, new_position)
             ):
                 request_control_cycle(self)
 
@@ -3282,19 +3280,7 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
                 self.device_name,
                 entity_id,
             )
-            trv.valve_position = convert_to_float(
-                str(_attrs.get("valve_position", None)), self.device_name, "startup"
-            )
-            if (
-                trv.valve_position is None
-                and trv.valve_position_entity is not None
-                and trv.valve_position_writable is False
-            ):
-                valve_state = self.hass.states.get(trv.valve_position_entity)
-                if state_is_live(valve_state):
-                    trv.valve_position = convert_to_float(
-                        valve_state.state, self.device_name, "startup"
-                    )
+            trv.valve_position = _resolve_reported_valve_position(self, trv, _s)
             # A device that publishes no range gets Better Thermostat's own,
             # which is stated in the Celsius it computes in.
             _max_temp = read_bound_celsius(
@@ -3458,7 +3444,7 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
                 )
             trv.failed_initialization_attempts = 0
             trv.awaiting_initialization = False
-            _track_readonly_valve_entities(self)
+            _track_readonly_valve_entity_ids(self)
             self._refresh_temperature_range()
             self.async_write_ha_state()
             request_control_cycle(self)
@@ -3855,7 +3841,8 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
         # listener above existed, and a TRV that has come back does not
         # necessarily report again soon.
         await self._initialize_arrived_trvs()
-        _track_readonly_valve_entities(self)
+        _track_readonly_valve_entity_ids(self)
+        await self._hand_over_trv_states()
         if self.window_sensor_entity_id is not None:
             self.async_on_remove(
                 async_track_state_change_event(
@@ -4039,6 +4026,63 @@ class BetterThermostat(ClimateEntity, RestoresLastAvailableState):
                 context=humidity_state.context,
             )
         )
+
+    async def _hand_over_trv_states(self) -> None:
+        """Refresh TRV temperature, valve position, and split-entity confirmation after startup."""
+        changed = False
+        for entity_id, trv in self.real_trvs.items():
+            if trv.awaiting_initialization:
+                continue
+            trv_state = self.hass.states.get(entity_id)
+            if trv_report_is_unreadable(self, entity_id, trv_state):
+                if (
+                    trv.current_temperature is not None
+                    or trv.valve_position is not None
+                ):
+                    changed = True
+                trv.current_temperature = None
+                trv.valve_position = None
+                trv.accept_next_internal_temperature = True
+                continue
+
+            fresh_temperature = attr_to_celsius(
+                self, trv_state, "current_temperature", None, "startup_handover()"
+            )
+            if (
+                fresh_temperature is not None
+                and is_reasonable_temperature(fresh_temperature)
+                and fresh_temperature != trv.current_temperature
+            ):
+                trv.current_temperature = fresh_temperature
+                trv.last_internal_sensor_change = self.clock.now()
+                changed = True
+
+            fresh_valve_position = _resolve_reported_valve_position(
+                self, trv, trv_state
+            )
+            if fresh_valve_position != trv.valve_position:
+                trv.valve_position = fresh_valve_position
+                changed = True
+
+            if (
+                trv.calibration is CalibrationOutput.LOCAL_BASED
+                and trv.calibration_received is False
+                and trv.local_temperature_calibration_entity is not None
+            ):
+                calibration_state = self.hass.states.get(
+                    trv.local_temperature_calibration_entity
+                )
+                if state_is_live(calibration_state):
+                    reported_calibration = await get_calibration_offset(self, entity_id)
+                    if abs(
+                        reported_calibration - trv.last_calibration
+                    ) <= calibration_confirm_tolerance(trv.local_calibration_step):
+                        trv.calibration_received = True
+                        changed = True
+
+        if changed:
+            self.async_write_ha_state()
+            request_control_cycle(self)
 
     async def _hand_over_contact_states(self) -> None:
         """Hand the window and door sensors' current states to their regions.

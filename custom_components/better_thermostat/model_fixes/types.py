@@ -26,6 +26,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Final,
+    Literal,
     NamedTuple,
     Protocol,
     TypedDict,
@@ -33,9 +34,10 @@ from typing import (
 )
 
 if TYPE_CHECKING:
-    from homeassistant.components.climate.const import HVACAction
+    from homeassistant.components.climate.const import HVACAction, HVACMode
     from homeassistant.core import Context, HomeAssistant, State
 
+    from custom_components.better_thermostat.core.clock import Clock
     from custom_components.better_thermostat.core.decide import KernelState
     from custom_components.better_thermostat.utils.telemetry import CalibrationBalance
 
@@ -80,6 +82,15 @@ class QuirkScratchpad(TypedDict, total=False):
     _shelly_blu_external_temperature_missing_logged: bool
     """Whether the missing Shelly BLU TRV external temperature number has
     been reported in the log."""
+
+    _ts0601_pulse_direction: Literal["open", "close"]
+    """Direction of an active fast valve setpoint pulse for TS0601 devices."""
+
+    _ts0601_pulse_started_monotonic: float
+    """Monotonic clock reading, in seconds, when the current pulse began."""
+
+    _ts0601_pulse_cooldown_until_monotonic: float
+    """Monotonic clock deadline before another TS0601 pulse may start."""
 
 
 class ModelFixTrv(Protocol):
@@ -160,6 +171,21 @@ class ModelFixTrv(Protocol):
         """Controller balance payload when a direct/valve controller owns it."""
         ...
 
+    @property
+    def min_temp(self) -> float | None:
+        """Minimum setpoint accepted by the TRV, in °C, when known."""
+        ...
+
+    @property
+    def max_temp(self) -> float:
+        """Maximum setpoint accepted by the TRV, in °C."""
+        ...
+
+    @property
+    def target_temp_step(self) -> float | None:
+        """Setpoint step reported by the TRV, in °C, when known."""
+        ...
+
 
 class QuirkTaskOwner(Protocol):
     """Where a quirk starts work that runs past the call that scheduled it."""
@@ -195,6 +221,16 @@ class ModelFixHost(Protocol):
     @property
     def hvac_action(self) -> HVACAction | None:
         """Current Better Thermostat HVAC action."""
+        ...
+
+    @property
+    def bt_hvac_mode(self) -> HVACMode | str | None:
+        """Current Better Thermostat HVAC mode."""
+        ...
+
+    @property
+    def clock(self) -> Clock:
+        """Clock providing monotonic and wall-clock time."""
         ...
 
     @property
@@ -492,12 +528,41 @@ class ValveKeepaliveQuirk(Protocol):
     """Seconds after a valve write at which the same opening is written again."""
 
 
+class LocalCalibrationSetpointPlan(NamedTuple):
+    """Setpoint plan for a TRV running under ``LOCAL_BASED`` calibration.
+
+    Attributes
+    ----------
+    setpoint : float
+        Setpoint to command to the TRV, in °C.
+    recheck_after_seconds : float | None
+        Optional timeout delay in seconds after which a control cycle should
+        run to re-evaluate or end an active setpoint pulse.
+    """
+
+    setpoint: float
+    recheck_after_seconds: float | None = None
+
+
+@runtime_checkable
+class LocalCalibrationSetpointQuirk(Protocol):
+    """A quirk that adjusts the outbound setpoint alongside local calibration."""
+
+    def resolve_local_calibration_setpoint(
+        self, host: ModelFixHost, entity_id: str, setpoint: float, /
+    ) -> LocalCalibrationSetpointPlan:
+        """Return the ``LOCAL_BASED`` setpoint plan for the TRV."""
+        ...
+
+
 __all__ = [
     "DEFAULT_VALVE_MAINTENANCE_INTERVAL_HOURS",
     "ExternalTemperatureQuirk",
     "IgnoredOffsetQuirk",
     "InitialTweakQuirk",
     "InvertedOffsetQuirk",
+    "LocalCalibrationSetpointPlan",
+    "LocalCalibrationSetpointQuirk",
     "LowestSetpointQuirk",
     "MaintenanceIntervalQuirk",
     "ModelFixHost",

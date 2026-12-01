@@ -55,6 +55,7 @@ def _full() -> dict[str, object]:
                     "child_lock": False,
                     "homematicip": False,
                     "keep_sensor_selection": True,
+                    "fast_valve_setpoint_pulse": True,
                     "balance_mode": "none",
                 },
             }
@@ -310,6 +311,7 @@ def test_the_described_keys_are_the_ones_the_constants_hold():
         const.CONF_CHILD_LOCK,
         const.CONF_HOMEMATICIP,
         const.CONF_KEEP_SENSOR_SELECTION,
+        const.CONF_FAST_VALVE_SETPOINT_PULSE,
         "balance_mode",
     }
 

@@ -167,6 +167,11 @@ Chooses one of the **8 control algorithms**—see **[Calibration types & algorit
   - A **Sonoff `TRVZB`** reverts to its internal sensor if it receives no external temperature for ~2 hours or after a reset/re-pairing; with this option on, Better Thermostat will not switch it back to external.
   - An **Aqara `SRTS-A01`** left on its external input keeps regulating on the last written temperature if the room sensor stops reporting; with this option off, Better Thermostat automatically switches it to its internal sensor during `sensor_fallback` / `hold`, whereas with this option on it leaves the selector untouched.
 
+#### `Fast valve setpoint pulse` *(Default: `Off`)*
+- **What it does:** Applies to supported `Offset Based` TRVs with live valve-position telemetry (such as Tuya **`TS0601_thermostat`**) so the valve can stroke quickly without distorting the room temperature shown on the TRV display:
+  - **When `Off` (default):** Better Thermostat synchronizes the TRV's displayed temperature to the room temperature via `local_temperature_calibration` and sends the unmodified room setpoint.
+  - **When `On`:** When Better Thermostat switches between `heating` and `idle` and the live valve position is still far from the target stroke, Better Thermostat temporarily sends a bounded setpoint pulse (up to 90 s, with a cooldown afterward) and immediately restores the normal room setpoint once the valve confirms the stroke, times out, or hits any fail-safe (`off`, `hold`, `sensor_fallback`, unavailable valve telemetry, or `homematicip`).
+
 ---
 
 ## HomematicIP / OpenCCU: Enabling `Offset Based` calibration

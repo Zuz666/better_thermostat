@@ -42,6 +42,7 @@ from homeassistant.components.climate import (
     SERVICE_SET_HVAC_MODE,
     SERVICE_SET_TEMPERATURE,
     ClimateEntity,
+    ClimateEntityFeature,
     HVACMode,
 )
 from homeassistant.components.number import (
@@ -51,6 +52,7 @@ from homeassistant.components.number import (
     NumberMode,
 )
 from homeassistant.components.select import DOMAIN as SELECT_DOMAIN, SelectEntity
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN, SensorEntity
 from homeassistant.config_entries import ConfigFlow
 from homeassistant.const import ATTR_TEMPERATURE, EVENT_CALL_SERVICE, UnitOfTemperature
 from homeassistant.core import Context
@@ -85,6 +87,7 @@ from .device_profiles import (
     published_unit,
     sensor_selector_id,
     valve_number_id,
+    valve_sensor_id,
 )
 
 DOMAIN = "better_thermostat"
@@ -234,6 +237,7 @@ class SimulatedClimate(ClimateEntity):
             None
         )
         self.valve_number: SimulatedValveNumber | None = None
+        self.valve_sensor: SimulatedValveSensor | None = None
         self.sensor_selector: SimulatedSensorSelector | None = None
         # The heads that take on this head's setpoint whenever it changes.
         self.setpoint_followers: list[SimulatedClimate] = []
@@ -242,6 +246,10 @@ class SimulatedClimate(ClimateEntity):
         self._attr_native_temperature_unit = profile.temperature_unit
         self._attr_hvac_modes = list(profile.hvac_modes)
         self._attr_supported_features = profile.supported_features
+        if profile.preset_modes:
+            self._attr_supported_features |= ClimateEntityFeature.PRESET_MODE
+            self._attr_preset_modes = list(profile.preset_modes)
+            self._attr_preset_mode = profile.preset_modes[0]
         self._attr_min_temp = profile.min_temp
         self._attr_max_temp = profile.max_temp
         self._attr_target_temperature_step = profile.target_temperature_step
@@ -265,6 +273,7 @@ class SimulatedClimate(ClimateEntity):
             self._attr_extra_state_attributes = {"offset_celsius": 0.0}
         self.set_temperature_calls: list[float | dict[str, float]] = []
         self.set_hvac_mode_calls: list[str] = []
+        self.set_preset_mode_calls: list[str] = []
         self.drop_next_setpoint_write = False
 
     @property
@@ -364,6 +373,13 @@ class SimulatedClimate(ClimateEntity):
         self._attr_hvac_mode = hvac_mode
         if self.profile.mode_write_setpoint is not None:
             self._attr_native_target_temperature = self.profile.mode_write_setpoint
+        self.async_write_ha_state()
+
+    @override
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        """Apply and confirm a preset write."""
+        self.set_preset_mode_calls.append(preset_mode)
+        self._attr_preset_mode = preset_mode
         self.async_write_ha_state()
 
 
@@ -523,6 +539,34 @@ class SimulatedValveNumber(_SimulatedNumber):
         self._attr_native_value = 0.0
 
 
+class SimulatedValveSensor(SensorEntity):
+    """Read-only valve position sensor on a device's Home Assistant device entry."""
+
+    _attr_should_poll = False
+    _attr_name = "position"
+    _attr_translation_key = "valve_position"
+
+    def __init__(self, profile: DeviceProfile):
+        """Attach the read-only valve sensor to the profile's device starting at zero."""
+        self._attr_unique_id = f"{_object_id(profile.entity_id)}_position"
+        self._attr_device_info = DeviceInfo(
+            identifiers=_device_identifiers(profile),
+            model=profile.model,
+            model_id=profile.model_id,
+        )
+        self._attr_native_value = 0.0
+
+    def set_value(self, value: float | None) -> None:
+        """Publish a new valve opening percentage."""
+        self._attr_native_value = value
+        self.async_write_ha_state()
+
+    def set_available(self, available: bool) -> None:
+        """Take the valve sensor offline or bring it back online."""
+        self._attr_available = available
+        self.async_write_ha_state()
+
+
 class SimulatedSensorSelector(SelectEntity):
     """The selector that decides which sensor a device regulates on.
 
@@ -634,6 +678,10 @@ async def build_devices(hass, *profiles: DeviceProfile) -> list[SimulatedClimate
         for p in profiles
     ):
         raise ValueError("a number channel needs has_device_registry_entry=True")
+    if not with_device and any(
+        p.valve_channel is ValveChannel.READONLY_SENSOR for p in profiles
+    ):
+        raise ValueError("a sensor valve channel needs has_device_registry_entry=True")
     # The model rides on the device registry entry too, and a profile that
     # lost it would run as an unquirked device with nothing saying so.
     if not with_device and any(p.model is not None for p in profiles):
@@ -651,6 +699,7 @@ async def build_devices(hass, *profiles: DeviceProfile) -> list[SimulatedClimate
     entities: list[SimulatedClimate] = []
     numbers: list[_SimulatedNumber] = []
     selects: list[SimulatedSensorSelector] = []
+    sensors: list[SimulatedValveSensor] = []
     for profile in profiles:
         entity = SimulatedClimate(profile)
         # Pinned before adding: without it a device-backed entity is
@@ -681,6 +730,11 @@ async def build_devices(hass, *profiles: DeviceProfile) -> list[SimulatedClimate
             valve.entity_id = valve_number_id(profile)
             entity.valve_number = valve
             numbers.append(valve)
+        if profile.valve_channel is ValveChannel.READONLY_SENSOR:
+            valve_sensor = SimulatedValveSensor(profile)
+            valve_sensor.entity_id = valve_sensor_id(profile)
+            entity.valve_sensor = valve_sensor
+            sensors.append(valve_sensor)
         if profile.external_temperature_input:
             selector = SimulatedSensorSelector(profile)
             selector.entity_id = sensor_selector_id(profile)
@@ -695,7 +749,7 @@ async def build_devices(hass, *profiles: DeviceProfile) -> list[SimulatedClimate
             by_entity_id[leader_id].setpoint_followers.append(entity)
 
     if with_device:
-        await _add_devices_from_config_entry(hass, entities, numbers, selects)
+        await _add_devices_from_config_entry(hass, entities, numbers, selects, sensors)
     else:
         await _add_devices_from_yaml(hass, entities)
 
@@ -706,6 +760,8 @@ async def build_devices(hass, *profiles: DeviceProfile) -> list[SimulatedClimate
         assert hass.states.get(number.entity_id) is not None
     for select in selects:
         assert hass.states.get(select.entity_id) is not None
+    for sensor in sensors:
+        assert hass.states.get(sensor.entity_id) is not None
     return entities
 
 
@@ -717,7 +773,9 @@ async def _add_devices_from_yaml(hass, entities) -> None:
     )
 
 
-async def _add_devices_from_config_entry(hass, entities, numbers, selects) -> None:
+async def _add_devices_from_config_entry(
+    hass, entities, numbers, selects, sensors
+) -> None:
     """Add the entities through a config entry, so they get a device.
 
     Every line is load-bearing: without the mocked config flow platform the
@@ -728,6 +786,7 @@ async def _add_devices_from_config_entry(hass, entities, numbers, selects) -> No
         [CLIMATE_DOMAIN]
         + ([NUMBER_DOMAIN] if numbers else [])
         + ([SELECT_DOMAIN] if selects else [])
+        + ([SENSOR_DOMAIN] if sensors else [])
     )
 
     async def async_setup_entry(hass, entry):
@@ -747,6 +806,10 @@ async def _add_devices_from_config_entry(hass, entities, numbers, selects) -> No
     if selects:
         setup_test_component_platform(
             hass, SELECT_DOMAIN, selects, from_config_entry=True
+        )
+    if sensors:
+        setup_test_component_platform(
+            hass, SENSOR_DOMAIN, sensors, from_config_entry=True
         )
     device_entry = MockConfigEntry(domain=DEVICE_INTEGRATION)
     device_entry.add_to_hass(hass)
@@ -824,6 +887,8 @@ def make_entry(
     availability_guard_grace_seconds: int = DEFAULT_AVAILABILITY_GUARD_GRACE_SECONDS,
     distribute_valve_by_trv_temperature: bool = False,
     keep_sensor_selection: bool = False,
+    fast_valve_setpoint_pulse: bool = False,
+    protect_overheating: bool = False,
 ) -> MockConfigEntry:
     """Build a config entry for ``devices``, matching the current entry schema.
 
@@ -843,8 +908,8 @@ def make_entry(
     come back once it turns on.
 
     ``distribute_valve_by_trv_temperature`` is the group's split of its valve
-    command by the heads' readings, and ``keep_sensor_selection`` is set on
-    every head.
+    command by the heads' readings, and ``keep_sensor_selection`` and
+    ``fast_valve_setpoint_pulse`` are set on every head.
     """
     if isinstance(devices, GroupScenario):
         profiles, cooler = list(devices.profiles), None
@@ -872,13 +937,14 @@ def make_entry(
                     # guard that tells ``None`` from ``False`` then takes
                     # neither branch, which removes the path from the run
                     # rather than testing it loosely.
-                    "protect_overheating": False,
+                    "protect_overheating": protect_overheating,
                     "no_off_system_mode": False,
                     "heat_auto_swapped": heat_auto_swapped,
                     "valve_maintenance": profile.valve_maintenance,
                     "child_lock": False,
                     "homematicip": False,
                     "keep_sensor_selection": keep_sensor_selection,
+                    "fast_valve_setpoint_pulse": fast_valve_setpoint_pulse,
                 },
             }
             for profile in profiles
