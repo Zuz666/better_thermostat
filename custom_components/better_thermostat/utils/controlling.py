@@ -476,6 +476,52 @@ def _schedule_budget_retry(
         trv.budget_retry = BudgetRetry(due_at=due_at, task=task)
 
 
+def _cancel_pulse_recheck(trv: Trv) -> None:
+    """Cancel any pending local-calibration setpoint pulse recheck on ``trv``."""
+    scheduled = trv.pulse_recheck
+    if scheduled is not None:
+        scheduled.task.cancel()
+        trv.pulse_recheck = None
+
+
+def _schedule_pulse_recheck(
+    self: BetterThermostat, entity_id: str, recheck_in_seconds: float
+) -> None:
+    """Queue one control cycle via HA timer when a setpoint pulse expires."""
+    trv = self.real_trvs[entity_id]
+    delay = max(recheck_in_seconds, 0.0)
+    due_at = self.clock.monotonic() + delay
+    scheduled = trv.pulse_recheck
+    if scheduled is not None:
+        if scheduled.due_at <= due_at:
+            return
+        scheduled.task.cancel()
+        trv.pulse_recheck = None
+
+    async def _recheck() -> None:
+        due: asyncio.Future[None] = self.hass.loop.create_future()
+
+        @callback
+        def _due(_now: datetime) -> None:
+            if not due.done():
+                due.set_result(None)
+
+        cancel_timer = async_call_later(self.hass, delay, _due)
+        try:
+            await due
+        finally:
+            cancel_timer()
+            if trv.pulse_recheck is not None and trv.pulse_recheck.due_at == due_at:
+                trv.pulse_recheck = None
+        request_control_cycle(self)
+
+    task = self.task_manager.create_task(
+        _recheck(), name=f"bt_pulse_recheck_{entity_id}"
+    )
+    if task is not None:
+        trv.pulse_recheck = BudgetRetry(due_at=due_at, task=task)
+
+
 def _schedule_reachability_retry(self: BetterThermostat, entity_id: str) -> None:
     """Queue one control cycle for an offline TRV's next retry window.
 
@@ -2818,6 +2864,7 @@ async def control_trv(
 
             _temperature = _remapped_states.get("temperature", None)
             _calibration = _remapped_states.get("local_temperature_calibration", None)
+            _recheck_after_seconds = _remapped_states.get("recheck_after_seconds", None)
 
             _advanced = self.real_trvs[entity_id].advanced
             _calibration_mode = configured_calibration_mode(_advanced)
@@ -3016,6 +3063,16 @@ async def control_trv(
                 # retry handling. No thermostat write or confirmation follows.
                 _stamp_heartbeat(self)
                 return True
+
+            if (
+                self.kernel_state.control_mode.mode == ControlMode.HOLD
+                or _new_hvac_mode == HVACMode.OFF
+                or trv_desired.suppression is not None
+            ):
+                _extra = self.real_trvs[entity_id].extra
+                _extra.pop("_ts0601_pulse_direction", None)
+                _extra.pop("_ts0601_pulse_started_monotonic", None)
+                _recheck_after_seconds = None
 
             # Manage TRVs with no HVACMode.OFF
             _trv_has_no_off = _no_off_system_mode(self.real_trvs[entity_id])
@@ -3470,6 +3527,11 @@ async def control_trv(
                     # again. That value is BT's own from here on.
                     self.real_trvs[entity_id].remember_setpoint_held(_temperature)
                     clear_unapplied_setpoint(self, entity_id)
+
+            if _recheck_after_seconds is not None:
+                _schedule_pulse_recheck(self, entity_id, _recheck_after_seconds)
+            else:
+                _cancel_pulse_recheck(self.real_trvs[entity_id])
 
         # Watchdog heartbeat: the control loop demonstrably ran.
         _stamp_heartbeat(self)

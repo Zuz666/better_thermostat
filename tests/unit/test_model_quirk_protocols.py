@@ -29,6 +29,7 @@ from custom_components.better_thermostat.model_fixes.types import (
     IgnoredOffsetQuirk,
     InitialTweakQuirk,
     InvertedOffsetQuirk,
+    LocalCalibrationSetpointQuirk,
     LowestSetpointQuirk,
     MaintenanceIntervalQuirk,
     ModelQuirks,
@@ -43,7 +44,7 @@ from custom_components.better_thermostat.model_fixes.types import (
 from tests.factories import ThermostatStandIn
 
 PACKAGE = model_fixes.__name__
-NOT_A_MODEL = {"model_quirks", "types"}
+NOT_A_MODEL = {"local_calibration", "model_quirks", "types"}
 ENTITY_ID = "climate.trv"
 
 # Everything the dispatch narrows a quirk module to.
@@ -53,6 +54,7 @@ PROTOCOLS = (
     IgnoredOffsetQuirk,
     InitialTweakQuirk,
     InvertedOffsetQuirk,
+    LocalCalibrationSetpointQuirk,
     LowestSetpointQuirk,
     MaintenanceIntervalQuirk,
     OffsetRangeQuirk,

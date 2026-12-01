@@ -61,6 +61,7 @@ from .utils.const import (
     CONF_DOOR_OFF_DELAY,
     CONF_DOOR_OFF_DELAY_AFTER,
     CONF_DOOR_SENSORS,
+    CONF_FAST_VALVE_SETPOINT_PULSE,
     CONF_HEAT_AUTO_SWAPPED,
     CONF_HOMEMATICIP,
     CONF_HUMIDITY_SENSOR,
@@ -320,6 +321,7 @@ _AdvancedDraft = TypedDict(  # noqa: UP013
         "child_lock": bool,
         "homematicip": bool,
         "keep_sensor_selection": bool,
+        "fast_valve_setpoint_pulse": bool,
     },
 )
 
@@ -514,6 +516,7 @@ def _stored_advanced(draft: _AdvancedDraft) -> TrvAdvanced:
     stored[CONF_CHILD_LOCK] = draft[CONF_CHILD_LOCK]
     stored[CONF_HOMEMATICIP] = draft[CONF_HOMEMATICIP]
     stored[CONF_KEEP_SENSOR_SELECTION] = draft[CONF_KEEP_SENSOR_SELECTION]
+    stored[CONF_FAST_VALVE_SETPOINT_PULSE] = draft[CONF_FAST_VALVE_SETPOINT_PULSE]
     return stored
 
 
@@ -814,6 +817,12 @@ def _build_advanced_fields(
             default=get_bool(CONF_KEEP_SENSOR_SELECTION, False),
         )
     ] = bool
+    ordered[
+        vol.Optional(
+            CONF_FAST_VALVE_SETPOINT_PULSE,
+            default=get_bool(CONF_FAST_VALVE_SETPOINT_PULSE, False),
+        )
+    ] = bool
 
     return ordered
 
@@ -842,6 +851,9 @@ def _normalize_advanced_submission(
         CONF_HOMEMATICIP: _as_bool(data.get(CONF_HOMEMATICIP), homematic),
         CONF_KEEP_SENSOR_SELECTION: _as_bool(
             data.get(CONF_KEEP_SENSOR_SELECTION), False
+        ),
+        CONF_FAST_VALVE_SETPOINT_PULSE: _as_bool(
+            data.get(CONF_FAST_VALVE_SETPOINT_PULSE), False
         ),
     }
     if CONF_MPC_V2_PLANT_PRESET in data:

@@ -19,6 +19,8 @@ from custom_components.better_thermostat.model_fixes.types import (
     IgnoredOffsetQuirk,
     InitialTweakQuirk,
     InvertedOffsetQuirk,
+    LocalCalibrationSetpointPlan,
+    LocalCalibrationSetpointQuirk,
     LowestSetpointQuirk,
     ModelFixHost,
     ModelQuirks,
@@ -535,8 +537,6 @@ def fix_local_calibration(
         self, entity_id, calibration_offset
     )
 
-    _new_offset = round(_new_offset, 1)
-
     if calibration_offset != _new_offset:
         _LOGGER.debug(
             "better_thermostat %s: %s - calibration offset model fix: %s to %s",
@@ -572,6 +572,16 @@ def fix_target_temperature_calibration(
         )
 
     return _new_temperature
+
+
+def resolve_local_calibration_setpoint(
+    self: ModelFixHost, entity_id: str, setpoint: float
+) -> LocalCalibrationSetpointPlan:
+    """Resolve the setpoint plan for a TRV running in ``LOCAL_BASED`` mode."""
+    quirks: object = self.real_trvs[entity_id].model_quirks
+    if isinstance(quirks, LocalCalibrationSetpointQuirk):
+        return quirks.resolve_local_calibration_setpoint(self, entity_id, setpoint)
+    return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
 
 async def override_set_hvac_mode(

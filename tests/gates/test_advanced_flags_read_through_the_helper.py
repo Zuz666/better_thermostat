@@ -22,6 +22,7 @@ _FLAG_CONSTANTS = (
     "CONF_CHILD_LOCK",
     "CONF_HOMEMATICIP",
     "CONF_KEEP_SENSOR_SELECTION",
+    "CONF_FAST_VALVE_SETPOINT_PULSE",
 )
 _FLAG_VALUES = frozenset(getattr(const, name) for name in _FLAG_CONSTANTS)
 

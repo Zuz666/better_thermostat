@@ -58,6 +58,7 @@ class ValveChannel(StrEnum):
     NONE = "none"
     NUMBER_ENTITY = "number_entity"
     MODEL_QUIRK = "model_quirk"
+    READONLY_SENSOR = "readonly_sensor"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -194,6 +195,7 @@ class DeviceProfile:
     danfoss_ally_external_sensor: bool = False
     copies_setpoint_of: str | None = None
     rejects_hvac_mode_writes: bool = False
+    preset_modes: tuple[str, ...] = ()
 
 
 def published_unit(profile: DeviceProfile) -> UnitOfTemperature:
@@ -262,6 +264,11 @@ def danfoss_ally_external_sensor_id(profile: DeviceProfile) -> str:
 def valve_number_id(profile: DeviceProfile) -> str:
     """Return the entity id of the valve number on this device."""
     return f"number.{profile.entity_id.split('.', 1)[1]}_valve_position"
+
+
+def valve_sensor_id(profile: DeviceProfile) -> str:
+    """Return the entity id of the read-only valve sensor on this device."""
+    return f"sensor.{profile.entity_id.split('.', 1)[1]}_position"
 
 
 def sensor_selector_id(profile: DeviceProfile) -> str:
@@ -459,6 +466,47 @@ TUYA_OFFSET_TRV = DeviceProfile(
 Its one active mode is heat_cool, its calibration is the number the tuya
 integration names ``temp_correction``, and every mode written to it, even the
 one it is in, puts its setpoint back to 15 °C.
+"""
+
+TS0601_THERMOSTAT_OFFSET_TRV = DeviceProfile(
+    name="ts0601_thermostat_offset_trv",
+    integration="mqtt",
+    calibration="local_calibration_based",
+    has_device_registry_entry=True,
+    model="TS0601_thermostat",
+    min_temp=5.0,
+    max_temp=35.0,
+    target_temperature_step=0.5,
+    current_temperature=19.0,
+    offset_channel=OffsetChannel.NUMBER_ENTITY,
+    offset_range=(-9.0, 9.0, 0.5),
+    valve_channel=ValveChannel.READONLY_SENSOR,
+)
+"""A Tuya TS0601_thermostat head under Zigbee2MQTT with a read-only valve sensor.
+
+It calibrates in 0.5 K offset steps, reports valve opening percentage on a
+read-only ``sensor.*_position`` entity, and keeps its displayed temperature aligned
+with the room unless ``fast_valve_setpoint_pulse`` pulses its setpoint.
+"""
+
+TV01_ZB_OFFSET_TRV = DeviceProfile(
+    name="tv01_zb_offset_trv",
+    integration="mqtt",
+    calibration="local_calibration_based",
+    has_device_registry_entry=True,
+    model="TV01-ZB",
+    min_temp=5.0,
+    max_temp=30.0,
+    target_temperature_step=0.5,
+    current_temperature=19.0,
+    offset_channel=OffsetChannel.NUMBER_ENTITY,
+    offset_range=(-5.0, 5.0, 0.1),
+    preset_modes=("manual",),
+)
+"""A Tuya TV01-ZB head under Zigbee2MQTT mapped onto the TV02-Zigbee quirk.
+
+It calibrates in 0.1 K offset steps, supports the ``manual`` preset to keep off
+its internal schedule, and smooths its display sync with a 0.3 K deadband.
 """
 
 ZWAVE_CAPPED_TRV = DeviceProfile(
@@ -895,6 +943,8 @@ SINGLE_ROLE_PROFILES = (
     OFF_GRID_FAHRENHEIT_TRV,
     MQTT_OFFSET_TRV,
     TUYA_OFFSET_TRV,
+    TS0601_THERMOSTAT_OFFSET_TRV,
+    TV01_ZB_OFFSET_TRV,
     ZWAVE_CAPPED_TRV,
     ZWAVE_SPIRIT_OFFSET_TRV,
     MATTER_NARROW_OFFSET_TRV,
@@ -942,6 +992,12 @@ SHAPES_FROM_REPORTS: dict[str, DeviceProfile | RoleScenario | GroupScenario] = {
     ),
     "a head that applies less of its offset than its number entity takes": (
         MATTER_NARROW_OFFSET_TRV
+    ),
+    "a TS0601_thermostat head with a read-only valve position sensor": (
+        TS0601_THERMOSTAT_OFFSET_TRV
+    ),
+    "a TV01-ZB head calibrating in 0.1 K steps with a manual preset": (
+        TV01_ZB_OFFSET_TRV
     ),
 }
 """The device shapes users have reported a bug against, by what they are.

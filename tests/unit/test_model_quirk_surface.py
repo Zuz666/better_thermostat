@@ -32,17 +32,22 @@ import inspect
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-from homeassistant.components.climate.const import HVACAction
+from homeassistant.components.climate.const import HVACAction, HVACMode
 from homeassistant.core import State
 import pytest
 
+from custom_components.better_thermostat.core.clock import FakeClock
+from custom_components.better_thermostat.core.decide import running_kernel_state
 from custom_components.better_thermostat.model_fixes import default as default_quirk
-from custom_components.better_thermostat.model_fixes.types import ModelFixHost
+from custom_components.better_thermostat.model_fixes.types import (
+    LocalCalibrationSetpointPlan,
+    ModelFixHost,
+)
 from tests.factories import ThermostatStandIn, trv_record
 
 QUIRKS_DIR = Path(default_quirk.__file__).parent
 PRODUCTION_ROOT = QUIRKS_DIR.parent
-NOT_A_MODEL = {"__init__", "model_quirks", "types", "default"}
+NOT_A_MODEL = {"__init__", "local_calibration", "model_quirks", "types", "default"}
 
 ENTITY_ID = "climate.trv"
 
@@ -61,6 +66,7 @@ OPTIONAL = (
     "initial_tweak",
     "lowest_setpoint",
     "maybe_set_external_temperature",
+    "resolve_local_calibration_setpoint",
     "trv_state_unknown_as_available",
     "local_calibration_shifts_setpoint",
     "local_calibration_inverted",
@@ -79,6 +85,7 @@ CALL_CONTRACT = {
     "override_set_valve": ((50,), bool),
     "initial_tweak": ((), type(None)),
     "lowest_setpoint": ((4.0,), float),
+    "resolve_local_calibration_setpoint": ((21.0,), LocalCalibrationSetpointPlan),
     "trv_state_unknown_as_available": ((), bool),
     "local_calibration_shifts_setpoint": ((), bool),
     "local_calibration_inverted": ((), bool),
@@ -127,8 +134,11 @@ def _host():
     host.door_sensor_entity_id = None
     host.room_temperature = 19.5
     host.heat_target_temperature = 21.0
+    host.bt_hvac_mode = HVACMode.HEAT
     host.hvac_action = HVACAction.IDLE
     host.in_maintenance = False
+    host.clock = FakeClock(monotonic_value=100.0)
+    host.kernel_state = running_kernel_state()
     host.hass = MagicMock()
     host.hass.services.async_call = AsyncMock()
     host.hass.states.get = lambda requested: State(

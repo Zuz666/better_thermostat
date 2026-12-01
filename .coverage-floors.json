@@ -72,6 +72,7 @@
   "custom_components/better_thermostat/model_fixes/ZWA021.py": 100.0,
   "custom_components/better_thermostat/model_fixes/__init__.py": 100.0,
   "custom_components/better_thermostat/model_fixes/default.py": 99.2,
+  "custom_components/better_thermostat/model_fixes/local_calibration.py": 100.0,
   "custom_components/better_thermostat/model_fixes/model_quirks.py": 100.0,
   "custom_components/better_thermostat/model_fixes/types.py": 100.0,
   "custom_components/better_thermostat/number.py": 99.3,

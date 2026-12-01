@@ -26,8 +26,12 @@ from custom_components.better_thermostat.calibration import (
 )
 from custom_components.better_thermostat.core.fsm.control_mode import ControlMode
 from custom_components.better_thermostat.events.cooler import cooling_writes_as_held
+from custom_components.better_thermostat.model_fixes.local_calibration import (
+    crossed_valve_boundary,
+)
 from custom_components.better_thermostat.model_fixes.model_quirks import (
     lowest_setpoint,
+    resolve_local_calibration_setpoint,
     trv_report_is_unreadable,
 )
 from custom_components.better_thermostat.trv import UnreadReport
@@ -45,7 +49,7 @@ from custom_components.better_thermostat.utils.helpers import (
     SentCommand,
     adopt_reported_hvac_modes,
     attr_to_celsius,
-    calibration_match_tolerance,
+    calibration_confirm_tolerance,
     configured_calibration_mode,
     configured_calibration_output,
     convert_to_float,
@@ -91,6 +95,7 @@ class OutboundTrvPayload(TypedDict):
     local_temperature: float | None
     system_mode: str | None
     local_temperature_calibration: NotRequired[float]
+    recheck_after_seconds: NotRequired[float]
 
 
 def accepts_user_setpoint(
@@ -404,10 +409,20 @@ def _reports_only_own_writes(
     handler under BT's context as well, so the context alone does not say the
     report is BT's write coming back. The values do: a report is BT's own when
     its mode is the one the device already reported or the one BT last sent
-    it, and its setpoint is the one the device already reported or one BT
-    wrote to it.
+    it, its internal temperature and valve position did not move, and its
+    setpoint is the one the device already reported or one BT wrote to it.
     """
     if new_state.state not in (old_state.state, trv.last_hvac_mode):
+        return False
+    if attr_to_celsius(
+        self, new_state, "current_temperature", None, "_reports_only_own_writes()"
+    ) != attr_to_celsius(
+        self, old_state, "current_temperature", None, "_reports_only_own_writes()"
+    ):
+        return False
+    if new_state.attributes.get("valve_position") != old_state.attributes.get(
+        "valve_position"
+    ):
         return False
     reported = read_setpoint_celsius(
         self, new_state, TRV_SETPOINT_KEYS, "_reports_only_own_writes()"
@@ -782,8 +797,8 @@ async def trigger_trv_change(
         return
 
     if trv_report_is_unreadable(self, entity_id, _org_trv_state):
-        # The device is gone; its last internal temperature must not
-        # keep feeding SENSOR_FALLBACK and the ladder as if it were live.
+        # The device is gone; its last internal temperature and valve position
+        # must not keep feeding SENSOR_FALLBACK, quirks, or the ladder as if live.
         if trv.current_temperature is not None:
             _LOGGER.debug(
                 "better_thermostat %s: TRV %s became %s; invalidating its "
@@ -793,6 +808,7 @@ async def trigger_trv_change(
                 _org_trv_state.state,
             )
             trv.current_temperature = None
+        trv.valve_position = None
         # The next valid reading is the first live data after the
         # outage and must not be dropped by the debounce below.
         trv.accept_next_internal_temperature = True
@@ -923,7 +939,7 @@ async def trigger_trv_change(
                             )
                         if abs(
                             _reported_calibration - trv.last_calibration
-                        ) <= calibration_match_tolerance(trv.local_calibration_step):
+                        ) <= calibration_confirm_tolerance(trv.local_calibration_step):
                             trv.calibration_received = True
                             _LOGGER.debug(
                                 "better_thermostat %s: calibration accepted by TRV %s",
@@ -1000,10 +1016,17 @@ async def trigger_trv_change(
 
     val_pos = _org_trv_state.attributes.get("valve_position")
     if val_pos is not None:
+        previous_valve_position = trv.valve_position
         trv.valve_position = convert_to_float(
             str(val_pos), self.device_name, "trv_event"
         )
         trv.valve_report_answered = False
+        if (
+            trv.calibration is CalibrationOutput.LOCAL_BASED
+            and trv.valve_position != previous_valve_position
+            and crossed_valve_boundary(previous_valve_position, trv.valve_position)
+        ):
+            _main_change = True
 
     if device_released(self, entity_id):
         # The user drives the device. Its mode is cached as it reports it, so
@@ -1443,6 +1466,7 @@ def convert_outbound_states(
     """
     _new_local_calibration = None
     _new_heating_setpoint = None
+    _recheck_after_seconds: float | None = None
     advanced = self.real_trvs[entity_id].advanced
 
     try:
@@ -1456,7 +1480,11 @@ def convert_outbound_states(
 
         elif _calibration_output == CalibrationOutput.LOCAL_BASED:
             _new_local_calibration = calculate_calibration_local(self, entity_id)
-            _new_heating_setpoint = self.heat_target_temperature
+            _setpoint_plan = resolve_local_calibration_setpoint(
+                self, entity_id, self.heat_target_temperature
+            )
+            _new_heating_setpoint = _setpoint_plan.setpoint
+            _recheck_after_seconds = _setpoint_plan.recheck_after_seconds
 
         elif _calibration_output in (
             CalibrationOutput.TARGET_TEMP_BASED,
@@ -1539,6 +1567,8 @@ def convert_outbound_states(
         }
         if _new_local_calibration is not None:
             _payload["local_temperature_calibration"] = _new_local_calibration
+        if _recheck_after_seconds is not None:
+            _payload["recheck_after_seconds"] = _recheck_after_seconds
         return _payload
     except Exception as e:
         _LOGGER.exception(
