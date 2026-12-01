@@ -282,6 +282,7 @@ _CONSTRUCTOR_DEFAULTED = (
     "learning_paused",
     "learning_held",
     "learning_pause_changes",
+    "_tracked_readonly_valve_entities",
     "_cooler_last_sent",
     "_saved_state",
 )

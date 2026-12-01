@@ -45,6 +45,7 @@ from custom_components.better_thermostat.utils.helpers import (
     SentCommand,
     adopt_reported_hvac_modes,
     attr_to_celsius,
+    calibration_match_tolerance,
     configured_calibration_mode,
     configured_calibration_output,
     convert_to_float,
@@ -66,6 +67,7 @@ from custom_components.better_thermostat.utils.helpers import (
     room_mode_intent,
     setpoint_at_minimum,
     setpoint_echo_window,
+    state_is_live,
 )
 from custom_components.better_thermostat.utils.hvac_action import parse_hvac_action
 from custom_components.better_thermostat.utils.scheduler import request_control_cycle
@@ -894,24 +896,60 @@ async def trigger_trv_change(
 
         # async def in controlling? (left as note)
         if trv.calibration_received is False:
-            trv.calibration_received = True
-            _LOGGER.debug(
-                "better_thermostat %s: calibration accepted by TRV %s",
-                self.device_name,
-                entity_id,
-            )
-            _main_change = False
-            if trv.calibration is CalibrationOutput.LOCAL_BASED:
-                trv.last_calibration = await get_calibration_offset(self, entity_id)
-                if _crossed_handover(trv, handovers):
-                    return await _read_held_state_instead(
-                        self,
-                        entity_id,
-                        trv,
-                        self.hass.states.get(entity_id),
-                        mode_settled,
-                        request_cycle,
+            if (
+                trv.calibration is CalibrationOutput.LOCAL_BASED
+                and trv.local_temperature_calibration_entity is not None
+            ):
+                # Split-entity TRVs often publish climate current_temperature
+                # before the separate number entity updates; only release the
+                # write gate once the calibration entity confirms the command,
+                # and preserve trv.last_calibration rather than adopting stale state.
+                if not trv.ignore_trv_states:
+                    _calibration_state = self.hass.states.get(
+                        trv.local_temperature_calibration_entity
                     )
+                    if state_is_live(_calibration_state):
+                        _reported_calibration = await get_calibration_offset(
+                            self, entity_id
+                        )
+                        if _crossed_handover(trv, handovers):
+                            return await _read_held_state_instead(
+                                self,
+                                entity_id,
+                                trv,
+                                self.hass.states.get(entity_id),
+                                mode_settled,
+                                request_cycle,
+                            )
+                        if abs(
+                            _reported_calibration - trv.last_calibration
+                        ) <= calibration_match_tolerance(trv.local_calibration_step):
+                            trv.calibration_received = True
+                            _LOGGER.debug(
+                                "better_thermostat %s: calibration accepted by TRV %s",
+                                self.device_name,
+                                entity_id,
+                            )
+                _main_change = False
+            else:
+                trv.calibration_received = True
+                _LOGGER.debug(
+                    "better_thermostat %s: calibration accepted by TRV %s",
+                    self.device_name,
+                    entity_id,
+                )
+                _main_change = False
+                if trv.calibration is CalibrationOutput.LOCAL_BASED:
+                    trv.last_calibration = await get_calibration_offset(self, entity_id)
+                    if _crossed_handover(trv, handovers):
+                        return await _read_held_state_instead(
+                            self,
+                            entity_id,
+                            trv,
+                            self.hass.states.get(entity_id),
+                            mode_settled,
+                            request_cycle,
+                        )
 
         # Under SENSOR_FALLBACK the TRV readings are the room temperature,
         # so a new one is controlled on even when it confirms an offset write.

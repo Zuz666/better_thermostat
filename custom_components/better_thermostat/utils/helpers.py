@@ -2647,6 +2647,18 @@ def get_current_set_temperatures(
 # (0.1) — it can never conflate two distinct setpoints.
 SETPOINT_MATCH_TOLERANCE = 0.01
 
+# Floor for the commanded-vs-reported offset comparison. Covers nominal fine steps
+# while staying below the 0.1 K resolution TRVs report temperature at.
+OFFSET_MATCH_TOLERANCE_K: Final = 0.05
+
+
+def calibration_match_tolerance(step: float | None) -> float:
+    """Return the tolerance in Kelvin for comparing commanded vs reported offsets."""
+    if step is None or step <= 0:
+        return OFFSET_MATCH_TOLERANCE_K
+    # Slack against float noise when the difference is exactly one step.
+    return max(OFFSET_MATCH_TOLERANCE_K, step + 1e-6)
+
 
 def matches_any_setpoint(
     value: float | None,

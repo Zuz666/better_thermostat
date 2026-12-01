@@ -33,9 +33,11 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from homeassistant.components.climate.const import HVACAction
     from homeassistant.core import Context, HomeAssistant, State
 
     from custom_components.better_thermostat.core.decide import KernelState
+    from custom_components.better_thermostat.utils.telemetry import CalibrationBalance
 
 
 class QuirkScratchpad(TypedDict, total=False):
@@ -136,6 +138,36 @@ class ModelFixTrv(Protocol):
         """Forget the valve opening last commanded, so the next cycle writes it."""
         ...
 
+    @property
+    def current_temperature(self) -> float | None:
+        """Temperature reported by the TRV (after its own local offset)."""
+        ...
+
+    @property
+    def last_calibration(self) -> float:
+        """Local calibration offset last commanded to the TRV."""
+        ...
+
+    @property
+    def valve_position(self) -> float | None:
+        """Reported valve opening percentage, or None when unknown."""
+        ...
+
+    @property
+    def valve_position_entity(self) -> str | None:
+        """Discovered valve position entity id, or None when absent."""
+        ...
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """Action reported by the TRV itself, or None when absent."""
+        ...
+
+    @property
+    def calibration_balance(self) -> CalibrationBalance | None:
+        """Controller balance payload when a direct/valve controller owns it."""
+        ...
+
 
 class QuirkTaskOwner(Protocol):
     """Where a quirk starts work that runs past the call that scheduled it."""
@@ -166,6 +198,11 @@ class ModelFixHost(Protocol):
     @property
     def heat_target_temperature(self) -> float:
         """Setpoint Better Thermostat is regulating towards."""
+        ...
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        """Current Better Thermostat HVAC action."""
         ...
 
     @property
