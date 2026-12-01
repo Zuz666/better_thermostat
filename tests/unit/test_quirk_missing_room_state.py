@@ -16,6 +16,7 @@ offset conditionally hand it back untouched.
 
 from importlib import import_module
 
+from homeassistant.components.climate.const import HVACAction
 import pytest
 
 from custom_components.better_thermostat.model_fixes import TS0601_thermostat
@@ -36,10 +37,9 @@ SEA801 = import_module(
 
 ENTITY_ID = "climate.trv"
 
-# The two modules that share one shape: compare, nudge conditionally, and
-# otherwise return the offset unchanged. TS0601 hands a Saswell head on to
-# SEA801 and passes every other one through.
-CONDITIONAL_NUDGE_QUIRKS = [TS0601_thermostat, SEA801]
+# SEA801 keeps the conditional nudge; TS0601 delegates Saswell heads to it
+# and passes others through, while TS0601_thermostat syncs display temperature.
+CONDITIONAL_NUDGE_QUIRKS = [SEA801]
 
 
 def _thermostat(room_temperature, heat_target_temperature):
@@ -47,9 +47,17 @@ def _thermostat(room_temperature, heat_target_temperature):
     bt = ThermostatStandIn()
     bt.room_temperature = room_temperature
     bt.heat_target_temperature = heat_target_temperature
+    bt.hvac_action = HVACAction.IDLE
     bt.device_name = "test"
     bt.real_trvs = {ENTITY_ID: trv_record(entity_id=ENTITY_ID)}
     return bt
+
+
+def test_ts0601_thermostat_returns_offset_without_a_room_reading():
+    """Without a room reading TS0601_thermostat leaves the offset unchanged."""
+    bt = _thermostat(room_temperature=None, heat_target_temperature=21.0)
+
+    assert TS0601_thermostat.fix_local_calibration(bt, ENTITY_ID, 1.3) == 1.3
 
 
 @pytest.mark.parametrize("quirk", CONDITIONAL_NUDGE_QUIRKS)
