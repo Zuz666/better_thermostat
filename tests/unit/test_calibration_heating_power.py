@@ -148,16 +148,26 @@ class TestWithoutDirectValveControl:
     """Without valve support the legacy per-channel math applies."""
 
     def test_local_heating_uses_the_legacy_offset_math(self):
-        """Compute last_cal - ((minimum_calibration + trv_temperature) * valve_position)."""
+        """Interpolate between synced calibration offset and min limit without windup."""
         bt = _make_bt(HVACAction.HEATING)
         with (
             patch(f"{_CAL}._supports_direct_valve_control", return_value=False),
             patch(f"{_CAL}.heating_power_valve_position", return_value=0.5),
         ):
             result = calculate_calibration_local(bt, ENTITY_ID)
-        # 0.0 - ((-5.0 + 21.0) * 0.5) = -8.0; range is the safety hull's job.
-        assert result == pytest.approx(-8.0)
+        # sync = 20.0 - 21.0 = -1.0; margin = -5.0 - (-1.0) = -4.0; -1.0 + (-4.0 * 0.5) = -3.0.
+        assert result == pytest.approx(-3.0)
         assert bt.real_trvs[ENTITY_ID].calibration_balance is None
+
+    def test_local_heating_legacy_offset_stays_bounded_across_cycles(self):
+        """Repeating cycles update from true sync base rather than winding down to limit."""
+        bt = _make_bt(HVACAction.HEATING, trv_temperature=18.0, last_calibration=-3.0)
+        with (
+            patch(f"{_CAL}._supports_direct_valve_control", return_value=False),
+            patch(f"{_CAL}.heating_power_valve_position", return_value=0.5),
+        ):
+            result = calculate_calibration_local(bt, ENTITY_ID)
+        assert result == pytest.approx(-3.0)
 
     def test_setpoint_heating_uses_the_legacy_setpoint_math(self):
         """Compute trv_temperature + ((max_temp - trv_temperature) * valve_position)."""

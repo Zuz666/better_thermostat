@@ -1413,6 +1413,7 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
     _new_trv_calibration = (
         _cur_external_temperature - _cur_trv_temperature
     ) + _current_trv_calibration
+    _sync_calibration = _new_trv_calibration
 
     if traits.balance is None:
         # DEFAULT and non-controller modes carry no valve/controller data.
@@ -1450,10 +1451,10 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
     if traits.adjust is not None:
 
         def _legacy_offset(valve_position: float) -> float:
-            return _current_trv_calibration - (
-                (self.real_trvs[entity_id].min_local_calibration + _cur_trv_temperature)
-                * valve_position
+            margin = min(
+                0.0, self.real_trvs[entity_id].min_local_calibration - _sync_calibration
             )
+            return _sync_calibration + margin * valve_position
 
         _new_trv_calibration, _skip_post_adjustments = traits.adjust(
             self,
@@ -1488,8 +1489,12 @@ def calculate_calibration_local(self: BetterThermostat, entity_id: str) -> float
         )
 
         # Overheating protection only ever closes the valve: the term counts
-        # from heating target + tolerance and is zero below that line.
-        if _overheating_protection:
+        # from heating target + tolerance and is zero below that line, and is
+        # omitted once the device already reports its valve at 0 %.
+        _reported_valve = self.real_trvs[entity_id].valve_position
+        if _overheating_protection and not (
+            _reported_valve is not None and _reported_valve <= 0.0
+        ):
             if self.hvac_action == HVACAction.IDLE:
                 if _cur_external_temperature > _cur_target_temperature + self.tolerance:
                     _overheating_term = (

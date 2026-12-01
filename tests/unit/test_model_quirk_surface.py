@@ -32,6 +32,7 @@ import inspect
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+from homeassistant.components.climate.const import HVACAction
 from homeassistant.core import State
 import pytest
 
@@ -122,6 +123,7 @@ def _host():
     host.context = None
     host.room_temperature = 19.5
     host.heat_target_temperature = 21.0
+    host.hvac_action = HVACAction.IDLE
     host.in_maintenance = False
     host.hass = MagicMock()
     host.hass.services.async_call = AsyncMock()

@@ -101,6 +101,7 @@ from custom_components.better_thermostat.utils.const import (
 from custom_components.better_thermostat.utils.helpers import (
     COOLER_QUANTIZATION_TOLERANCE_K,
     COOLER_SETPOINT_KEYS,
+    OFFSET_MATCH_TOLERANCE_K as _OFFSET_MATCH_TOLERANCE_K,
     SETPOINT_MATCH_TOLERANCE,
     TRV_SETPOINT_KEYS,
     CoolerCommand,
@@ -109,6 +110,7 @@ from custom_components.better_thermostat.utils.helpers import (
     SentCommand,
     as_published_setpoint,
     attr_to_celsius,
+    calibration_match_tolerance,
     clamp_valve_percent,
     configured_calibration_mode,
     configured_calibration_output,
@@ -172,16 +174,7 @@ MIN_WRITE_INTERVAL_S = 30.0
 HOMEMATICIP_MIN_WRITE_INTERVAL_S = 600.0
 # Device tolerance when comparing commanded vs reported setpoints.
 RECONCILE_TOLERANCE_K = 0.05
-# Floor for the commanded-vs-reported offset comparison. One declared offset
-# step is the right window only while that step describes the grid the device
-# reports on; an adapter declaring a nominal 0.01 K step describes a
-# continuous range instead, and any report rounded coarser than that then reads
-# as a divergence the write gate re-asserts on every control cycle. The floor
-# covers those roundings and stays below the 0.1 K resolution a TRV reports its
-# own temperature at, so no calibration error the room can feel hides beneath
-# it. The setpoint channel's read-back tolerance describes a different
-# comparison, so the offset channel carries its own floor.
-OFFSET_MATCH_TOLERANCE_K = 0.05
+OFFSET_MATCH_TOLERANCE_K: Final = _OFFSET_MATCH_TOLERANCE_K
 # Resend throttle for the cooler path: cooler commands go straight to the
 # service call (no reconciler in between), so an identical command is
 # suppressed while the device's state feedback lags. A changed desired value
@@ -734,10 +727,7 @@ def _calibration_match_tolerance(self: BetterThermostat, entity_id: str) -> floa
         self.device_name,
         "controlling()",
     )
-    if step is None or step <= 0:
-        return OFFSET_MATCH_TOLERANCE_K
-    # Slack against float noise when the difference is exactly one step.
-    return max(OFFSET_MATCH_TOLERANCE_K, step + 1e-6)
+    return calibration_match_tolerance(step)
 
 
 def _offset_diverges(self: BetterThermostat, trv: Trv) -> bool:
@@ -3251,7 +3241,10 @@ async def control_trv(
                     _last_requested = trv.last_calibration_requested
                     if _last_requested is None:
                         _last_requested = _last_sent
-                    if float(_last_requested) != _calibration or _command_diverged:
+                    if (
+                        abs(float(_last_requested) - _calibration) > 1e-6
+                        or _command_diverged
+                    ):
                         if _released_during_cycle(self, entity_id):
                             return True
                         # A deferred offset re-derives on the next control cycle
@@ -3265,11 +3258,22 @@ async def control_trv(
                                 _calibration,
                                 _current_calibration,
                             )
-                            if await set_calibration_offset(
-                                self, entity_id, _calibration
-                            ):
-                                trv.calibration_received = False
-                                trv.calibration_write_generation += 1
+                            previous_received = trv.calibration_received
+                            previous_generation = trv.calibration_write_generation
+                            trv.calibration_received = False
+                            trv.calibration_write_generation += 1
+                            written = False
+                            try:
+                                written = await set_calibration_offset(
+                                    self, entity_id, _calibration
+                                )
+                            finally:
+                                if not written:
+                                    trv.calibration_received = previous_received
+                                    trv.calibration_write_generation = (
+                                        previous_generation
+                                    )
+                            if written:
                                 self.task_manager.create_task(
                                     check_calibration(
                                         self,
