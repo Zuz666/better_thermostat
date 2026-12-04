@@ -3072,6 +3072,7 @@ async def control_trv(
                 _extra = self.real_trvs[entity_id].extra
                 _extra.pop("_ts0601_pulse_direction", None)
                 _extra.pop("_ts0601_pulse_started_monotonic", None)
+                _extra.pop("_ts0601_pulse_setpoint", None)
                 _recheck_after_seconds = None
 
             # Manage TRVs with no HVACMode.OFF

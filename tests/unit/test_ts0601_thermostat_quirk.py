@@ -73,6 +73,8 @@ def _make_host(
     bt_hvac_mode: HVACMode = HVACMode.HEAT,
     displayed_temperature: float | None = 22.5,
     last_calibration: float = -2.0,
+    min_local_calibration: float = -7.0,
+    max_local_calibration: float = 7.0,
     valve_position: float | None = 0.0,
     valve_position_entity: str | None = None,
     valve_state_value: str | None = None,
@@ -120,6 +122,8 @@ def _make_host(
         model="TS0601_thermostat",
     )
     trv.current_temperature = displayed_temperature
+    trv.min_local_calibration = min_local_calibration
+    trv.max_local_calibration = max_local_calibration
     trv.valve_position = valve_position
     trv.valve_position_entity = valve_position_entity
     trv.local_calibration_step = 0.5
@@ -557,6 +561,7 @@ class TestOptionBFastValveSetpointPulse:
         trv = host.real_trvs[ENTITY_ID]
         trv.extra["_ts0601_pulse_direction"] = "open"
         trv.extra["_ts0601_pulse_started_monotonic"] = 90.0
+        trv.extra["_ts0601_pulse_setpoint"] = 33.5
 
         plan = resolve_local_calibration_setpoint(host, ENTITY_ID, 21.5)
         assert plan == LocalCalibrationSetpointPlan(
@@ -722,6 +727,7 @@ class TestOptionBWiringAndExistingSurface:
         trv = host.real_trvs[ENTITY_ID]
         trv.extra["_ts0601_pulse_direction"] = "open"
         trv.extra["_ts0601_pulse_started_monotonic"] = 90.0
+        trv.extra["_ts0601_pulse_setpoint"] = 33.5
         snapshot = make_snapshot()
         desired = DesiredState(
             call_for_heat=False,
@@ -757,6 +763,7 @@ class TestOptionBWiringAndExistingSurface:
 
         assert "_ts0601_pulse_direction" not in trv.extra
         assert "_ts0601_pulse_started_monotonic" not in trv.extra
+        assert "_ts0601_pulse_setpoint" not in trv.extra
         schedule_recheck.assert_not_called()
         cancel_recheck.assert_called_once_with(trv)
 
@@ -829,12 +836,14 @@ class TestOptionBWiringAndExistingSurface:
         trv = trv_record(entity_id=ENTITY_ID)
         trv.extra["_ts0601_pulse_direction"] = "open"
         trv.extra["_ts0601_pulse_started_monotonic"] = 100.0
+        trv.extra["_ts0601_pulse_setpoint"] = 33.5
         trv.extra["_ts0601_pulse_cooldown_until_monotonic"] = 280.0
 
         trv.forget_external_temperature_writes()
 
         assert "_ts0601_pulse_direction" not in trv.extra
         assert "_ts0601_pulse_started_monotonic" not in trv.extra
+        assert "_ts0601_pulse_setpoint" not in trv.extra
         assert "_ts0601_pulse_cooldown_until_monotonic" not in trv.extra
 
     @pytest.mark.asyncio
@@ -857,3 +866,221 @@ class TestOptionBWiringAndExistingSurface:
         ) == pytest.approx(21.0)
         assert await override_set_hvac_mode(host, ENTITY_ID, HVACMode.HEAT) is False
         assert await override_set_temperature(host, ENTITY_ID, 21.0) is False
+
+
+class TestRailSaturationAndPinnedPulse:
+    """Calibration limit assist and pinned pulse setpoints prevent sawtooth and rewrites."""
+
+    def test_lower_rail_heating_assists_both_options_and_valve_outages(self) -> None:
+        """HEATING at minimum calibration assists setpoint past warm display."""
+        for pulse_enabled, valve_position, valve_state in (
+            (False, 100.0, "100"),
+            (True, 65.0, "65"),
+            (True, None, STATE_UNAVAILABLE),
+        ):
+            host = _make_host(
+                fast_valve_setpoint_pulse=pulse_enabled,
+                hvac_action=HVACAction.HEATING,
+                heat_target_temperature=24.0,
+                displayed_temperature=28.0,
+                last_calibration=-9.0,
+                min_local_calibration=-9.0,
+                max_local_calibration=9.0,
+                maximum_temperature=35.0,
+                valve_position=valve_position,
+                valve_position_entity=VALVE_ENTITY_ID,
+                valve_state_value=valve_state,
+            )
+            assert resolve_local_calibration_setpoint(
+                host, ENTITY_ID, 24.0
+            ) == LocalCalibrationSetpointPlan(setpoint=29.5, recheck_after_seconds=None)
+
+        clamped_host = _make_host(
+            hvac_action=HVACAction.HEATING,
+            heat_target_temperature=24.0,
+            displayed_temperature=29.5,
+            last_calibration=-9.0,
+            min_local_calibration=-9.0,
+            max_local_calibration=9.0,
+            maximum_temperature=30.0,
+            valve_position=100.0,
+        )
+        assert resolve_local_calibration_setpoint(
+            clamped_host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=30.0, recheck_after_seconds=None)
+
+    def test_upper_rail_idle_assists_and_respects_floor(self) -> None:
+        """IDLE or COOLING at maximum calibration assists setpoint past cool display."""
+        for action in (HVACAction.IDLE, HVACAction.COOLING):
+            host = _make_host(
+                hvac_action=action,
+                heat_target_temperature=22.5,
+                displayed_temperature=21.0,
+                last_calibration=9.0,
+                min_local_calibration=-9.0,
+                max_local_calibration=9.0,
+                minimum_temperature=5.0,
+                valve_position=0.0,
+            )
+            assert resolve_local_calibration_setpoint(
+                host, ENTITY_ID, 22.5
+            ) == LocalCalibrationSetpointPlan(setpoint=19.5, recheck_after_seconds=None)
+
+        floored_host = _make_host(
+            hvac_action=HVACAction.IDLE,
+            heat_target_temperature=10.0,
+            displayed_temperature=5.5,
+            last_calibration=9.0,
+            min_local_calibration=-9.0,
+            max_local_calibration=9.0,
+            minimum_temperature=None,
+            valve_position=0.0,
+        )
+        assert resolve_local_calibration_setpoint(
+            floored_host, ENTITY_ID, 10.0
+        ) == LocalCalibrationSetpointPlan(setpoint=5.0, recheck_after_seconds=None)
+
+    @pytest.mark.parametrize(
+        ("action", "displayed", "last_cal", "bt_mode", "ctrl_mode", "balanced"),
+        [
+            (HVACAction.HEATING, 28.0, -8.5, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.HEATING, 23.0, -9.0, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.IDLE, 28.0, -9.0, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.IDLE, 21.0, 8.5, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.IDLE, 25.0, 9.0, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.HEATING, 21.0, 9.0, HVACMode.HEAT, ControlMode.OPTIMAL, False),
+            (HVACAction.HEATING, 28.0, -9.0, HVACMode.OFF, ControlMode.OPTIMAL, False),
+            (HVACAction.HEATING, 28.0, -9.0, HVACMode.HEAT, ControlMode.HOLD, False),
+            (
+                HVACAction.HEATING,
+                28.0,
+                -9.0,
+                HVACMode.HEAT,
+                ControlMode.SENSOR_FALLBACK,
+                False,
+            ),
+            (HVACAction.HEATING, 28.0, -9.0, HVACMode.HEAT, ControlMode.OPTIMAL, True),
+        ],
+    )
+    def test_rail_assist_inactive_when_off_rail_safe_or_guarded(
+        self,
+        action: HVACAction,
+        displayed: float,
+        last_cal: float,
+        bt_mode: HVACMode,
+        ctrl_mode: ControlMode,
+        balanced: bool,
+    ) -> None:
+        """Assist stays inactive off the limits, well on the safe side, or under guards."""
+        host = _make_host(
+            hvac_action=action,
+            bt_hvac_mode=bt_mode,
+            control_mode=ctrl_mode,
+            with_calibration_balance=balanced,
+            heat_target_temperature=24.0,
+            displayed_temperature=displayed,
+            last_calibration=last_cal,
+            min_local_calibration=-9.0,
+            max_local_calibration=9.0,
+            valve_position=100.0 if action == HVACAction.HEATING else 0.0,
+        )
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=24.0, recheck_after_seconds=None)
+
+    def test_option_b_completes_or_times_out_into_rail_assist_then_recovers(
+        self,
+    ) -> None:
+        """Open pulse on lower rail restores into assisted setpoint instead of room target."""
+        host = _make_host(
+            fast_valve_setpoint_pulse=True,
+            hvac_action=HVACAction.HEATING,
+            heat_target_temperature=24.0,
+            displayed_temperature=28.0,
+            last_calibration=-9.0,
+            min_local_calibration=-9.0,
+            max_local_calibration=9.0,
+            valve_position=60.0,
+            now_monotonic=100.0,
+        )
+        trv = host.real_trvs[ENTITY_ID]
+
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=35.0, recheck_after_seconds=90.0)
+        assert trv.extra["_ts0601_pulse_setpoint"] == 35.0
+
+        host.clock.advance(20.0)
+        trv.valve_position = 100.0
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=29.5, recheck_after_seconds=None)
+        assert "_ts0601_pulse_setpoint" not in trv.extra
+
+        # Cooling down the radiator off the -9.0 limit immediately restores 24.0.
+        host.clock.advance(20.0)
+        trv.valve_position = 55.0
+        trv.last_calibration = -8.5
+        trv.current_temperature = 23.0
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=24.0, recheck_after_seconds=None)
+
+        # Timeout while pinned on the -9.0 rail also exits into assisted 29.5.
+        host.clock.advance(200.0)
+        trv.last_calibration = -9.0
+        trv.current_temperature = 28.0
+        trv.valve_position = 50.0
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=35.0, recheck_after_seconds=90.0)
+        host.clock.advance(90.0)
+        assert resolve_local_calibration_setpoint(
+            host, ENTITY_ID, 24.0
+        ) == LocalCalibrationSetpointPlan(setpoint=29.5, recheck_after_seconds=None)
+
+    def test_pinned_pulse_setpoint_ignores_mid_pulse_display_rise_and_backfills_legacy(
+        self,
+    ) -> None:
+        """An active pulse retains its initial setpoint across display temperature updates."""
+        host = _make_host(
+            fast_valve_setpoint_pulse=True,
+            hvac_action=HVACAction.IDLE,
+            heat_target_temperature=24.0,
+            displayed_temperature=23.5,
+            valve_position=100.0,
+            now_monotonic=100.0,
+        )
+        trv = host.real_trvs[ENTITY_ID]
+
+        started = resolve_local_calibration_setpoint(host, ENTITY_ID, 24.0)
+        assert started == LocalCalibrationSetpointPlan(
+            setpoint=13.5, recheck_after_seconds=90.0
+        )
+        assert trv.extra["_ts0601_pulse_setpoint"] == 13.5
+
+        host.clock.advance(30.0)
+        trv.current_temperature = 25.0
+        still_closing = resolve_local_calibration_setpoint(host, ENTITY_ID, 24.0)
+        assert still_closing == LocalCalibrationSetpointPlan(
+            setpoint=13.5, recheck_after_seconds=60.0
+        )
+
+        trv.valve_position = 0.0
+        completed = resolve_local_calibration_setpoint(host, ENTITY_ID, 24.0)
+        assert completed == LocalCalibrationSetpointPlan(
+            setpoint=24.0, recheck_after_seconds=None
+        )
+        assert "_ts0601_pulse_setpoint" not in trv.extra
+
+        # A legacy in-flight state missing _ts0601_pulse_setpoint computes and caches it.
+        trv.extra.clear()
+        trv.extra["_ts0601_pulse_direction"] = "close"
+        trv.extra["_ts0601_pulse_started_monotonic"] = 110.0
+        trv.valve_position = 80.0
+        host.clock.advance(10.0)
+        backfilled = resolve_local_calibration_setpoint(host, ENTITY_ID, 24.0)
+        assert backfilled == LocalCalibrationSetpointPlan(
+            setpoint=14.0, recheck_after_seconds=60.0
+        )
+        assert trv.extra["_ts0601_pulse_setpoint"] == 14.0

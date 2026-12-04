@@ -462,6 +462,7 @@ class Trv:
             "_shelly_blu_external_temperature_written_at",
             "_ts0601_pulse_direction",
             "_ts0601_pulse_started_monotonic",
+            "_ts0601_pulse_setpoint",
             "_ts0601_pulse_cooldown_until_monotonic",
         ):
             self.extra.pop(key, None)

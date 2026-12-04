@@ -37,6 +37,11 @@ TS0601_WARM_HEAD = replace(
     name="ts0601_thermostat_warm_head",
     current_temperature=21.0,
 )
+TS0601_HOT_RADIATOR = replace(
+    TS0601_THERMOSTAT_OFFSET_TRV,
+    name="ts0601_thermostat_hot_radiator",
+    current_temperature=37.0,
+)
 
 
 def _mirror_offset_to_trv_display(fake_trv, raw_temperature: float) -> None:
@@ -291,3 +296,81 @@ async def test_tv01_zb_manual_preset_overheating_stability_and_tolerance_band(
         request_control_cycle(bt)
         assert await wait_for(hass, lambda: not bt.ignore_states)
         assert len(offset_number.set_value_calls) == settled_writes
+
+
+@pytest.mark.parametrize("fake_trv", [TS0601_HOT_RADIATOR], indirect=True)
+async def test_ts0601_option_b_rail_assist_and_pinned_close_pulse(hass, fake_trv):
+    """Saturated lower offset holds assisted setpoint and retains pinned close pulses."""
+    valve_sensor = fake_trv.valve_sensor
+    offset_number = fake_trv.offset_number
+    assert valve_sensor is not None
+    assert offset_number is not None
+    _mirror_offset_to_trv_display(fake_trv, raw_temperature=37.0)
+
+    valve_sensor.set_value(60.0)
+    set_room_sensor(hass, 22.5)
+    entry = make_entry(fake_trv.profile, fast_valve_setpoint_pulse=True)
+
+    with patch(WRITE_BUDGET, 0.0):
+        await setup_entry(hass, entry)
+        bt = await wait_for_startup(hass, entry)
+        clock = FakeClock(monotonic_value=bt.clock.monotonic(), now_value=dt_util.now())
+        bt.clock = clock
+        trv = bt.real_trvs[TRV_ID]
+
+        await hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": BT_ENTITY, "temperature": 24.0},
+            blocking=True,
+        )
+        assert await wait_for(
+            hass,
+            lambda: (
+                offset_number.native_value == pytest.approx(-9.0)
+                and fake_trv.native_current_temperature == pytest.approx(28.0)
+                and fake_trv.native_target_temperature == pytest.approx(35.0)
+                and not bt.ignore_states
+            ),
+        )
+
+        # Open stroke completion at -9.0 K limit rests at 29.5 C instead of 24.0 C.
+        valve_sensor.set_value(100.0)
+        assert await wait_for(
+            hass,
+            lambda: (
+                fake_trv.native_target_temperature == pytest.approx(29.5)
+                and trv.extra.get("_ts0601_pulse_direction") is None
+                and not bt.ignore_states
+            ),
+        )
+
+        # Past cooldown, warming to IDLE starts a close pulse whose setpoint stays pinned
+        # even if the TRV display temperature shifts mid-stroke.
+        clock.advance(200.0)
+        set_room_sensor(hass, 24.5)
+        assert await wait_for(
+            hass,
+            lambda: (
+                fake_trv.native_target_temperature == pytest.approx(14.0)
+                and trv.extra.get("_ts0601_pulse_setpoint") == pytest.approx(14.0)
+                and not bt.ignore_states
+            ),
+        )
+
+        writes_before_display_shift = len(fake_trv.set_temperature_calls)
+        fake_trv._attr_native_current_temperature = 22.0
+        fake_trv.async_set_context(Context())
+        fake_trv.async_write_ha_state()
+        await hass.async_block_till_done()
+        assert fake_trv.native_target_temperature == pytest.approx(14.0)
+        assert len(fake_trv.set_temperature_calls) == writes_before_display_shift
+
+        valve_sensor.set_value(0.0)
+        assert await wait_for(
+            hass,
+            lambda: (
+                fake_trv.native_target_temperature == pytest.approx(24.0)
+                and not bt.ignore_states
+            ),
+        )

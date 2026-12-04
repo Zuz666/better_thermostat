@@ -89,6 +89,9 @@ class QuirkScratchpad(TypedDict, total=False):
     _ts0601_pulse_started_monotonic: float
     """Monotonic clock reading, in seconds, when the current pulse began."""
 
+    _ts0601_pulse_setpoint: float
+    """Setpoint commanded when the current TS0601 pulse began, in °C."""
+
     _ts0601_pulse_cooldown_until_monotonic: float
     """Monotonic clock deadline before another TS0601 pulse may start."""
 
@@ -157,6 +160,16 @@ class ModelFixTrv(Protocol):
     @property
     def last_calibration(self) -> float:
         """Local calibration offset last commanded to the TRV."""
+        ...
+
+    @property
+    def min_local_calibration(self) -> float:
+        """Minimum local calibration offset accepted by the TRV, in K."""
+        ...
+
+    @property
+    def max_local_calibration(self) -> float:
+        """Maximum local calibration offset accepted by the TRV, in K."""
         ...
 
     @property

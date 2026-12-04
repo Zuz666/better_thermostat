@@ -50,14 +50,50 @@ _PULSE_MAX_DURATION_SECONDS: Final = 90.0
 _PULSE_SUCCESS_COOLDOWN_SECONDS: Final = 180.0
 _PULSE_TIMEOUT_COOLDOWN_SECONDS: Final = 900.0
 _DEFAULT_MIN_SETPOINT_CELSIUS: Final = 5.0
+_RAIL_LIMIT_EPSILON_KELVIN: Final = 0.01
+_RAIL_ASSIST_MARGIN_KELVIN: Final = 1.5
 
 
 def _clear_pulse(trv: ModelFixTrv, *, cooldown_until: float | None = None) -> None:
     """Clear any active setpoint pulse bookkeeping on ``trv``."""
     trv.extra.pop("_ts0601_pulse_direction", None)
     trv.extra.pop("_ts0601_pulse_started_monotonic", None)
+    trv.extra.pop("_ts0601_pulse_setpoint", None)
     if cooldown_until is not None:
         trv.extra["_ts0601_pulse_cooldown_until_monotonic"] = cooldown_until
+
+
+def _trv_min_temperature(trv: ModelFixTrv) -> float:
+    """Return the lowest setpoint accepted by ``trv`` in °C."""
+    return trv.min_temp if trv.min_temp is not None else _DEFAULT_MIN_SETPOINT_CELSIUS
+
+
+def _rail_saturation_assisted_setpoint(
+    trv: ModelFixTrv,
+    displayed_temperature: float,
+    target_temperature: float,
+    desired_direction: Literal["open", "close"],
+    fallback_setpoint: float,
+) -> float:
+    """Keep the TRV valve on the demanded side when offset calibration hits its limit."""
+    if (
+        desired_direction == "open"
+        and trv.last_calibration
+        <= trv.min_local_calibration + _RAIL_LIMIT_EPSILON_KELVIN
+        and displayed_temperature >= target_temperature - _HOLD_MARGIN_KELVIN
+    ):
+        return min(trv.max_temp, displayed_temperature + _RAIL_ASSIST_MARGIN_KELVIN)
+    if (
+        desired_direction == "close"
+        and trv.last_calibration
+        >= trv.max_local_calibration - _RAIL_LIMIT_EPSILON_KELVIN
+        and displayed_temperature <= target_temperature + _HOLD_MARGIN_KELVIN
+    ):
+        return max(
+            _trv_min_temperature(trv),
+            displayed_temperature - _RAIL_ASSIST_MARGIN_KELVIN,
+        )
+    return fallback_setpoint
 
 
 def _pulse_setpoint(
@@ -72,11 +108,8 @@ def _pulse_setpoint(
             trv.max_temp,
             max(displayed_temperature, target_temperature) + _PULSE_OPEN_DELTA_KELVIN,
         )
-    min_temperature = (
-        trv.min_temp if trv.min_temp is not None else _DEFAULT_MIN_SETPOINT_CELSIUS
-    )
     return max(
-        min_temperature,
+        _trv_min_temperature(trv),
         min(displayed_temperature, target_temperature) - _PULSE_CLOSE_DELTA_KELVIN,
     )
 
@@ -140,18 +173,11 @@ def resolve_local_calibration_setpoint(
         return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
     if (
-        not advanced_flag(trv.advanced, CONF_FAST_VALVE_SETPOINT_PULSE)
-        or advanced_flag(trv.advanced, CONF_HOMEMATICIP)
-        or trv.calibration_balance is not None
+        trv.calibration_balance is not None
         or self.bt_hvac_mode == HVACMode.OFF
         or self.kernel_state.control_mode.mode != ControlMode.OPTIMAL
         or trv.current_temperature is None
     ):
-        _clear_pulse(trv)
-        return LocalCalibrationSetpointPlan(setpoint=setpoint)
-
-    valve_position = resolve_live_valve_position(self, trv)
-    if valve_position is None:
         _clear_pulse(trv)
         return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
@@ -166,10 +192,23 @@ def resolve_local_calibration_setpoint(
         _clear_pulse(trv)
         return LocalCalibrationSetpointPlan(setpoint=setpoint)
 
+    target_temperature = resolve_trv_target_temperature(self, trv)
+    base_setpoint = _rail_saturation_assisted_setpoint(
+        trv, trv.current_temperature, target_temperature, desired_direction, setpoint
+    )
+
+    if (
+        not advanced_flag(trv.advanced, CONF_FAST_VALVE_SETPOINT_PULSE)
+        or advanced_flag(trv.advanced, CONF_HOMEMATICIP)
+        or (valve_position := resolve_live_valve_position(self, trv)) is None
+    ):
+        _clear_pulse(trv)
+        return LocalCalibrationSetpointPlan(setpoint=base_setpoint)
+
     now = self.clock.monotonic()
     active_direction = trv.extra.get("_ts0601_pulse_direction")
     started = trv.extra.get("_ts0601_pulse_started_monotonic")
-    target_temperature = resolve_trv_target_temperature(self, trv)
+    active_setpoint = trv.extra.get("_ts0601_pulse_setpoint")
 
     if active_direction is not None:
         completed = (
@@ -177,24 +216,26 @@ def resolve_local_calibration_setpoint(
         ) or (active_direction == "close" and valve_position <= 0.0)
         if completed:
             _clear_pulse(trv, cooldown_until=now + _PULSE_SUCCESS_COOLDOWN_SECONDS)
-            return LocalCalibrationSetpointPlan(setpoint=setpoint)
+            return LocalCalibrationSetpointPlan(setpoint=base_setpoint)
         if active_direction != desired_direction:
             _clear_pulse(trv)
         elif started is None or now - started >= _PULSE_MAX_DURATION_SECONDS:
             _clear_pulse(trv, cooldown_until=now + _PULSE_TIMEOUT_COOLDOWN_SECONDS)
-            return LocalCalibrationSetpointPlan(setpoint=setpoint)
+            return LocalCalibrationSetpointPlan(setpoint=base_setpoint)
         else:
             remaining = _PULSE_MAX_DURATION_SECONDS - (now - started)
-            return LocalCalibrationSetpointPlan(
-                setpoint=_pulse_setpoint(
+            if active_setpoint is None:
+                active_setpoint = _pulse_setpoint(
                     trv, trv.current_temperature, target_temperature, active_direction
-                ),
-                recheck_after_seconds=remaining,
+                )
+                trv.extra["_ts0601_pulse_setpoint"] = active_setpoint
+            return LocalCalibrationSetpointPlan(
+                setpoint=active_setpoint, recheck_after_seconds=remaining
             )
 
     cooldown_until = trv.extra.get("_ts0601_pulse_cooldown_until_monotonic")
     if cooldown_until is not None and now < cooldown_until:
-        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+        return LocalCalibrationSetpointPlan(setpoint=base_setpoint)
 
     needs_pulse = (
         desired_direction == "open"
@@ -204,15 +245,16 @@ def resolve_local_calibration_setpoint(
         and valve_position >= VALVE_PULSE_CLOSE_START_MIN_PERCENT
     )
     if not needs_pulse:
-        return LocalCalibrationSetpointPlan(setpoint=setpoint)
+        return LocalCalibrationSetpointPlan(setpoint=base_setpoint)
 
+    pulse_setpoint = _pulse_setpoint(
+        trv, trv.current_temperature, target_temperature, desired_direction
+    )
     trv.extra["_ts0601_pulse_direction"] = desired_direction
     trv.extra["_ts0601_pulse_started_monotonic"] = now
+    trv.extra["_ts0601_pulse_setpoint"] = pulse_setpoint
     return LocalCalibrationSetpointPlan(
-        setpoint=_pulse_setpoint(
-            trv, trv.current_temperature, target_temperature, desired_direction
-        ),
-        recheck_after_seconds=_PULSE_MAX_DURATION_SECONDS,
+        setpoint=pulse_setpoint, recheck_after_seconds=_PULSE_MAX_DURATION_SECONDS
     )
 
 
